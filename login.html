@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Sign in - Jolly Bakery Payroll</title>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+  <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px;
+      font-family: 'Outfit', system-ui, sans-serif; color: #e2e8f0;
+      background: radial-gradient(circle at 20% 10%, #1e3a8a 0%, #0b1224 55%, #050816 100%);
+    }
+    .card {
+      width: 100%; max-width: 400px; padding: 34px 30px 28px; border-radius: 18px;
+      background: rgba(15, 23, 42, 0.92); border: 1px solid rgba(148, 163, 184, 0.2);
+      box-shadow: 0 25px 60px rgba(0, 0, 0, 0.55);
+    }
+    .logo {
+      width: 64px; height: 64px; border-radius: 50%; margin: 0 auto 14px; display: flex; align-items: center; justify-content: center;
+      background: linear-gradient(135deg, #f59e0b, #b45309); color: #fff; font-size: 26px;
+      box-shadow: 0 0 25px rgba(245, 158, 11, 0.45);
+    }
+    h1 { margin: 0; text-align: center; font-size: 26px; letter-spacing: 1px; color: #fbbf24; }
+    .subtitle { margin: 4px 0 24px; text-align: center; font-size: 13px; color: #94a3b8; }
+    label { display: block; margin: 14px 0 6px; font-size: 13px; font-weight: 500; color: #cbd5e1; }
+    .field { position: relative; }
+    input {
+      width: 100%; padding: 12px 14px; border-radius: 10px; font: inherit; font-size: 15px;
+      border: 1px solid #334155; background: #0b1224; color: #f1f5f9; outline: none;
+    }
+    input:focus { border-color: #3b82f6; box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.25); }
+    .field input[type="password"], .field input.shown { padding-right: 44px; }
+    .toggle {
+      position: absolute; right: 6px; top: 50%; transform: translateY(-50%); background: none; border: none;
+      color: #94a3b8; cursor: pointer; padding: 8px 10px; font-size: 14px;
+    }
+    .toggle:hover { color: #e2e8f0; }
+    button.primary {
+      width: 100%; margin-top: 22px; padding: 13px; border: none; border-radius: 10px; cursor: pointer;
+      font: inherit; font-size: 15px; font-weight: 600; color: #fff;
+      background: linear-gradient(135deg, #2563eb, #1d4ed8); box-shadow: 0 8px 20px rgba(37, 99, 235, 0.35);
+    }
+    button.primary:hover:not(:disabled) { filter: brightness(1.1); }
+    button.primary:disabled { opacity: 0.6; cursor: wait; }
+    .error {
+      margin-top: 16px; padding: 10px 12px; border-radius: 10px; font-size: 13px; display: none;
+      background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.45); color: #fecaca;
+    }
+    .note { margin: 0 0 4px; font-size: 13px; line-height: 1.5; color: #94a3b8; }
+    .note strong { color: #fbbf24; }
+    .blocked { text-align: center; font-size: 14px; line-height: 1.6; color: #cbd5e1; }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="logo"><i class="fa-solid fa-bread-slice"></i></div>
+    <h1>JOLLY BAKERY</h1>
+    <p class="subtitle">Payroll &amp; Attendance Management System</p>
+
+    <p id="loading" class="note" style="text-align:center;">Loading...</p>
+
+    <!-- Normal sign-in -->
+    <form id="loginForm" class="hidden" autocomplete="on">
+      <label for="loginUser">Username</label>
+      <input id="loginUser" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+
+      <label for="loginPass">Password</label>
+      <div class="field">
+        <input id="loginPass" name="password" type="password" autocomplete="current-password" required>
+        <button type="button" class="toggle" data-target="loginPass" aria-label="Show password"><i class="fa-regular fa-eye"></i></button>
+      </div>
+
+      <button class="primary" type="submit">Sign in</button>
+    </form>
+
+    <!-- First-run: create the administrator -->
+    <form id="setupForm" class="hidden" autocomplete="off">
+      <p class="note"><strong>First-time setup.</strong> Create the Administrator login. You can add up to 4 more logins afterwards from inside the app.</p>
+
+      <label for="setupUser">Username</label>
+      <input id="setupUser" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="e.g. admin" required>
+
+      <label for="setupPass">Password (at least 8 characters)</label>
+      <div class="field">
+        <input id="setupPass" type="password" autocomplete="new-password" minlength="8" required>
+        <button type="button" class="toggle" data-target="setupPass" aria-label="Show password"><i class="fa-regular fa-eye"></i></button>
+      </div>
+
+      <label for="setupPass2">Confirm password</label>
+      <input id="setupPass2" type="password" autocomplete="new-password" minlength="8" required>
+
+      <button class="primary" type="submit">Create administrator</button>
+    </form>
+
+    <!-- First-run, but not on the server computer -->
+    <div id="blocked" class="blocked hidden">
+      No logins have been created yet.<br>
+      Open this page <strong>on the computer that runs the server</strong> to create the first login,
+      or run <code>python manage_logins.py add &lt;username&gt;</code> there.
+    </div>
+
+    <div id="error" class="error" role="alert"></div>
+  </div>
+
+  <script>
+    const $ = id => document.getElementById(id);
+
+    function showError(msg) {
+      const box = $('error');
+      box.textContent = msg;
+      box.style.display = msg ? 'block' : 'none';
+    }
+
+    async function postJSON(url, body) {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+      let data = {};
+      try { data = await res.json(); } catch (_) {}
+      if (!res.ok) throw new Error(data.error || 'Something went wrong. Please try again.');
+      return data;
+    }
+
+    async function submitWith(form, task) {
+      const btn = form.querySelector('button.primary');
+      showError('');
+      btn.disabled = true;
+      try {
+        await task();
+        location.replace('/');
+      } catch (err) {
+        showError(err.message === 'Failed to fetch' ? 'Cannot reach the server. Is it running?' : err.message);
+        btn.disabled = false;
+      }
+    }
+
+    $('loginForm').addEventListener('submit', e => {
+      e.preventDefault();
+      submitWith(e.target, () => postJSON('/api/auth/login', {
+        username: $('loginUser').value.trim(),
+        password: $('loginPass').value
+      }));
+    });
+
+    $('setupForm').addEventListener('submit', e => {
+      e.preventDefault();
+      if ($('setupPass').value !== $('setupPass2').value) {
+        showError('The two passwords do not match.');
+        return;
+      }
+      submitWith(e.target, () => postJSON('/api/auth/setup', {
+        username: $('setupUser').value.trim(),
+        password: $('setupPass').value
+      }));
+    });
+
+    // Show / hide password
+    document.querySelectorAll('.toggle').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const input = $(btn.dataset.target);
+        const show = input.type === 'password';
+        input.type = show ? 'text' : 'password';
+        input.classList.toggle('shown', show);
+        btn.innerHTML = `<i class="fa-regular ${show ? 'fa-eye-slash' : 'fa-eye'}"></i>`;
+      });
+    });
+
+    async function init() {
+      try {
+        const res = await fetch('/api/auth/status');
+        const status = await res.json();
+        if (status.authenticated) { location.replace('/'); return; }
+
+        $('loading').classList.add('hidden');
+        if (status.setup_required) {
+          if (status.setup_allowed_here) { $('setupForm').classList.remove('hidden'); $('setupUser').focus(); }
+          else $('blocked').classList.remove('hidden');
+        } else {
+          $('loginForm').classList.remove('hidden');
+          $('loginUser').focus();
+        }
+      } catch (err) {
+        $('loading').classList.add('hidden');
+        showError('Cannot reach the server. Is it running?');
+      }
+    }
+    init();
+  </script>
+</body>
+</html>

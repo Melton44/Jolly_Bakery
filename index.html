@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Jolly Bakery - Payroll & Attendance Management System</title>
+  
+  <!-- FontAwesome Icons & Google Fonts -->
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+  <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+  <!-- Background Overlay -->
+  <div class="bg-image"></div>
+  <div class="bg-overlay"></div>
+
+  <div class="app-container">
+    
+    <!-- HEADER -->
+    <header class="main-header">
+      <div class="header-left">
+        <div class="logo-circle"><i class="fa-solid fa-bread-slice"></i></div>
+        <div>
+          <h1>JOLLY BAKERY</h1>
+          <p class="subtitle">Payroll & Attendance Management System</p>
+        </div>
+      </div>
+      
+      <div class="header-controls">
+        <div class="period-selector">
+          <i class="fa-regular fa-calendar-days"></i>
+          <select id="selectMonth" onchange="switchPeriod()">
+            <option value="1">January</option><option value="2">February</option>
+            <option value="3">March</option><option value="4">April</option>
+            <option value="5">May</option><option value="6">June</option>
+            <option value="7">July</option><option value="8">August</option>
+            <option value="9">September</option><option value="10">October</option>
+            <option value="11" selected>November</option><option value="12">December</option>
+          </select>
+          <select id="selectYear" onchange="switchPeriod()">
+            <option value="2025">2025</option>
+            <option value="2026" selected>2026</option>
+            <option value="2027">2027</option>
+          </select>
+        </div>
+        <button class="btn btn-primary" onclick="openAddEmployeeModal()">
+          <i class="fa-solid fa-user-plus"></i> Add Employee
+        </button>
+      </div>
+    </header>
+
+    <!-- NAVIGATION TABS -->
+    <nav class="nav-bar">
+      <button class="nav-btn active" id="nav-dashboard" onclick="showTab('dashboard')">
+        <i class="fa-solid fa-chart-pie"></i> Dashboard
+      </button>
+      <button class="nav-btn" id="nav-employees" onclick="showTab('employees')">
+        <i class="fa-solid fa-users"></i> Employee Register
+      </button>
+      <button class="nav-btn" id="nav-payroll" onclick="showTab('payroll')">
+        <i class="fa-solid fa-table-list"></i> Payroll & Attendance
+      </button>
+      <button class="nav-btn" id="nav-reports" onclick="showTab('reports')">
+        <i class="fa-solid fa-file-invoice-dollar"></i> Reports & Payslips
+      </button>
+      <button class="nav-btn" id="nav-admin" onclick="showTab('admin')">
+        <i class="fa-solid fa-user-shield"></i> Admin Panel
+      </button>
+    </nav>
+
+    <!-- TAB 1: DASHBOARD -->
+    <main id="tab-dashboard" class="tab-content active">
+      <div class="stats-grid">
+        <div class="stat-card">
+          <div class="stat-icon bg-blue"><i class="fa-solid fa-users"></i></div>
+          <div class="stat-info">
+            <span class="stat-label">Active Staff</span>
+            <span class="stat-value" id="dashTotalStaff">0</span>
+          </div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-icon bg-purple"><i class="fa-solid fa-money-bill-wave"></i></div>
+          <div class="stat-info">
+            <span class="stat-label">Gross Payroll (KES)</span>
+            <span class="stat-value" id="dashGrossPayroll">0.00</span>
+          </div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-icon bg-orange"><i class="fa-solid fa-hand-holding-dollar"></i></div>
+          <div class="stat-info">
+            <span class="stat-label">Net Payable (KES)</span>
+            <span class="stat-value" id="dashNetPayroll">0.00</span>
+          </div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-icon bg-green"><i class="fa-solid fa-circle-check"></i></div>
+          <div class="stat-info">
+            <span class="stat-label">Paid Employees</span>
+            <span class="stat-value" id="dashPaidStatus">0 / 0</span>
+          </div>
+        </div>
+      </div>
+
+      <h2 class="section-title"><i class="fa-solid fa-layer-group"></i> Employee Categories / Departments</h2>
+      <div class="categories-grid" id="categoriesGrid"></div>
+    </main>
+
+    <!-- TAB 2: EMPLOYEES (With Search Bar) -->
+    <main id="tab-employees" class="tab-content">
+      <div class="panel">
+        <div class="panel-header">
+          <h2><i class="fa-solid fa-address-book"></i> Master Employee Directory</h2>
+          <div class="filter-group" style="display: flex; gap: 10px; align-items: center;">
+            <input type="text" id="employeeSearchInput" class="table-input" placeholder="Search by name or ID..." onkeyup="renderEmployeeTab()" style="width: 220px; padding: 8px 12px;">
+            <select id="empFilterCategory" onchange="renderEmployeeTab()">
+              <option value="ALL">All Categories</option>
+              <option value="Simba">Simba</option>
+              <option value="Chui">Chui</option>
+              <option value="Ndovu">Ndovu</option>
+              <option value="Nyati">Nyati</option>
+              <option value="Tiger">Tiger</option>
+              <option value="Cheetah">Cheetah</option>
+              <option value="Cakes">Cakes</option>
+              <option value="Oven">Oven</option>
+              <option value="Sales">Sales</option>
+              <option value="Others">Others</option>
+            </select>
+          </div>
+        </div>
+        
+        <div id="employeeTablesContainer"></div>
+      </div>
+    </main>
+
+    <!-- TAB 3: PAYROLL & ATTENDANCE -->
+    <!-- (A search box is added above the table by script.js; the Sales route-returns sheet is added below it for the Sales department) -->
+    <main id="tab-payroll" class="tab-content">
+      <div class="panel">
+        <div class="panel-header">
+          <div class="payroll-title-area">
+            <h2 id="payrollCategoryTitle">Simba Department</h2>
+            <span class="badge badge-period" id="payrollPeriodBadge">November 2026</span>
+          </div>
+          
+          <div class="category-pills" id="categoryPills"></div>
+        </div>
+
+        <div class="legend-bar">
+          <span class="legend-item"><span class="badge-code code-P">P</span> Present (Paid)</span>
+          <span class="legend-item"><span class="badge-code code-O">O</span> Off (Max 1 Paid/Mo)</span>
+          <span class="legend-item"><span class="badge-code code-A">A</span> Absent (Unpaid)</span>
+          <span class="legend-item"><span class="badge-code code-NONE">-</span> Unmarked</span>
+          <span class="legend-note"><i class="fa-solid fa-circle-info"></i> Click daily cells to cycle status. Horizontal scroll enabled for wide columns.</span>
+        </div>
+
+        <div class="table-responsive">
+          <table class="payroll-table" id="payrollTable">
+            <thead id="payrollTableHeader"></thead>
+            <tbody id="payrollTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </main>
+
+    <!-- TAB 4: REPORTS & PAYSLIPS -->
+    <main id="tab-reports" class="tab-content">
+      <div class="panel">
+        <div class="panel-header">
+          <h2><i class="fa-solid fa-receipt"></i> Monthly Payroll Summary & Payslips</h2>
+          <button class="btn btn-secondary" onclick="exportPayrollCSV()">
+            <i class="fa-solid fa-file-excel"></i> Export CSV
+          </button>
+        </div>
+
+        <div class="summary-cards" id="departmentSummaryGrid"></div>
+
+        <h3 class="section-title"><i class="fa-solid fa-print"></i> Generate Payslip</h3>
+        <!-- (A search box is added next to the dropdown by script.js) -->
+        <div class="payslip-selector">
+          <select id="payslipEmployeeSelect" class="form-control">
+            <option value="">-- Select Employee --</option>
+          </select>
+          <button class="btn btn-primary" onclick="generatePayslip()">View Payslip</button>
+        </div>
+
+        <!-- Payslip Output Card -->
+        <div id="payslipContainer" class="payslip-card" style="display:none;">
+          <div class="payslip-header">
+            <div>
+              <h3>JOLLY BAKERY</h3>
+              <p>Payroll Payslip - <span id="psPeriod"></span></p>
+            </div>
+            <button class="btn btn-sm btn-secondary" onclick="downloadPayslip()">
+              <i class="fa-solid fa-download"></i> Download
+            </button>
+          </div>
+          <hr>
+          <div class="payslip-details">
+            <div><strong>Employee Name:</strong> <span id="psName"></span></div>
+            <div><strong>Employee ID:</strong> <span id="psID"></span></div>
+            <div><strong>Category:</strong> <span id="psCategory"></span></div>
+            <div><strong>Daily Rate:</strong> KES <span id="psRate"></span></div>
+            <div><strong>Days Paid (P + O):</strong> <span id="psDays"></span></div>
+            <div><strong>Payment Status:</strong> <span id="psStatus"></span></div>
+          </div>
+          
+          <table class="payslip-table">
+            <thead>
+              <tr><th>EARNINGS</th><th>AMOUNT (KES)</th><th>DEDUCTIONS</th><th>AMOUNT (KES)</th></tr>
+            </thead>
+            <tbody>
+              <tr><td>Basic Pay</td><td id="psBasic">0.00</td><td>SHA (2.75%)</td><td id="psSHA">0.00</td></tr>
+              <tr><td>Overtime</td><td id="psOT">0.00</td><td>NSSF (6.00%)</td><td id="psNSSF">0.00</td></tr>
+              <tr><td>House Allowance</td><td id="psHA">0.00</td><td>Housing Fund (1.50%)</td><td id="psHF">0.00</td></tr>
+              <tr><td>Others</td><td id="psOthers">0.00</td><td>Service Charge</td><td id="psSC">150.00</td></tr>
+              <tr><td>Commission</td><td id="psComm">0.00</td><td>Advance</td><td id="psAdvance">0.00</td></tr>
+              <tr><td></td><td></td><td>Uniform</td><td id="psUniform">0.00</td></tr>
+              <tr><td></td><td></td><td>PAYE</td><td id="psPAYE">0.00</td></tr>
+              <tr class="highlight-row">
+                <td><strong>GROSS PAY</strong></td><td id="psGross"><strong>0.00</strong></td>
+                <td><strong>TOTAL DEDUCTIONS</strong></td><td id="psTotalDed"><strong>0.00</strong></td>
+              </tr>
+            </tbody>
+          </table>
+          <div class="payslip-net">
+            <span>NET PAY DUE:</span>
+            <span class="net-amount">KES <span id="psNet">0.00</span></span>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <!-- TAB 5: ADMIN PANEL -->
+    <main id="tab-admin" class="tab-content">
+      <div class="panel">
+        <div class="panel-header">
+          <h2><i class="fa-solid fa-shield-halved"></i> System Administration & Access Control</h2>
+        </div>
+        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 20px; padding: 10px 0;">
+          <div class="summary-card">
+            <h3><i class="fa-solid fa-users-gear"></i> User Roles & Permissions</h3>
+            <p style="color:#64748b; font-size:13px; margin: 10px 0;">Manage authorized users (Administrator, Payroll Staff, Management).</p>
+            <button class="btn btn-primary btn-sm" onclick="manageSystemUsers()">Manage Users</button>
+          </div>
+          <div class="summary-card">
+            <h3><i class="fa-solid fa-database"></i> Database Backups</h3>
+            <p style="color:#64748b; font-size:13px; margin: 10px 0;">Export SQL database dump or restore historical archives.</p>
+            <button class="btn btn-secondary btn-sm" onclick="downloadDatabaseBackup()">Download Backup</button>
+          </div>
+          <div class="summary-card">
+            <h3><i class="fa-solid fa-sliders"></i> Statutory Configurations</h3>
+            <p style="color:#64748b; font-size:13px; margin: 10px 0;">Statutory rates (SHA 2.75%, NSSF 6%, Housing Fund 1.5%, Service Charge KES 150). View and update them here.</p>
+            <button class="btn btn-primary btn-sm" onclick="viewStatutoryRates()">View Rates</button>
+          </div>
+        </div>
+      </div>
+    </main>
+
+  </div>
+
+  <!-- ADD / EDIT EMPLOYEE MODAL -->
+  <div class="modal-backdrop" id="employeeModal">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="modalEmpTitle">Add New Employee</h3>
+        <button class="close-btn" onclick="closeEmployeeModal()">&times;</button>
+      </div>
+      <form id="employeeForm" onsubmit="saveEmployee(event)">
+        <input type="hidden" id="empInternalId">
+        <div class="form-group">
+          <label>Employee Name</label>
+          <input type="text" id="empName" required placeholder="e.g. John Kamau">
+        </div>
+        <div class="form-group">
+          <label>Employee ID Code</label>
+          <input type="text" id="empCode" required placeholder="e.g. JB-101">
+        </div>
+        <div class="form-group">
+          <label>Category</label>
+          <select id="empCategory" required onchange="toggleSalesFields()">
+            <option value="Simba">Simba</option>
+            <option value="Chui">Chui</option>
+            <option value="Ndovu">Ndovu</option>
+            <option value="Nyati">Nyati</option>
+            <option value="Tiger">Tiger</option>
+            <option value="Cheetah">Cheetah</option>
+            <option value="Cakes">Cakes</option>
+            <option value="Oven">Oven</option>
+            <option value="Sales">Sales</option>
+            <option value="Others">Others</option>
+          </select>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label>Daily Rate (KES)</label>
+            <input type="number" id="empRate" required min="0" step="1" placeholder="350">
+          </div>
+          <div class="form-group">
+            <label>Active Status</label>
+            <select id="empActive">
+              <option value="true">Active</option>
+              <option value="false">Inactive / Left</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- Sales-only fields (shown by toggleSalesFields() when Category = Sales) -->
+        <div id="salesFields" style="display:none;">
+          <div class="form-row">
+            <div class="form-group">
+              <label>Pay Type</label>
+              <select id="empPayType" onchange="toggleSalesFields()">
+                <option value="daily">Fixed daily rate</option>
+                <option value="commission">Commission</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label>Commission %</label>
+              <input type="number" id="empCommission" min="0" max="100" step="0.01" placeholder="1">
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label>Route</label>
+              <input type="text" id="empRoute" list="routeOptions" placeholder="e.g. KISII" autocomplete="off">
+              <datalist id="routeOptions"></datalist>
+            </div>
+            <div class="form-group">
+              <label>Role on route</label>
+              <select id="empSalesRole">
+                <option value="Driver">Driver</option>
+                <option value="Salesperson">Salesperson</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" onclick="closeEmployeeModal()">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save Employee</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- PDF library for payslip downloads -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+  <script src="script.js"></script>
+</body>
+</html>
