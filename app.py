@@ -1,13 +1,16 @@
 import os
-import time
+from datetime import timedelta
 
-from flask import Flask, Response, abort, g, jsonify, redirect, request, send_from_directory
-from sqlalchemy import event, text
-from sqlalchemy.engine import Engine
+from flask import Flask, abort, jsonify, redirect, send_from_directory
+from sqlalchemy import text
 
-from auth import current_login, init_auth
+from auth import auth_bp, current_user, install_guard, load_secret_key
+from biometric import adms_bp, bio_bp, get_device_key
 from models import db, seed_defaults
+from perf import install_timing
 from routes import admin_bp, api_bp, sales_bp
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 app = Flask(__name__, static_folder=None)
 
@@ -17,40 +20,25 @@ app.config['SQLALCHEMY_DATABASE_URI'] = os.getenv(
     'postgresql://postgres:1041@localhost:5432/jolly_bakery'
 )
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+
+# Login sessions
+app.config['SECRET_KEY'] = load_secret_key(BASE_DIR)
+app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(hours=12)
+app.config['SESSION_COOKIE_HTTPONLY'] = True
+app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+# Set SESSION_COOKIE_SECURE=1 in the environment when the site is only served over https
+app.config['SESSION_COOKIE_SECURE'] = os.getenv('SESSION_COOKIE_SECURE') == '1'
+
 db.init_app(app)
 
+app.register_blueprint(auth_bp)
 app.register_blueprint(api_bp)
 app.register_blueprint(admin_bp)
 app.register_blueprint(sales_bp)
-
-# --- Speed diagnostics: how long each API call took and how many database queries it ran ---
-@event.listens_for(Engine, 'before_cursor_execute')
-def _count_queries(conn, cursor, statement, parameters, context, executemany):
-    try:
-        g.query_count = getattr(g, 'query_count', 0) + 1
-    except RuntimeError:  # not inside a request (start-up work)
-        pass
-
-
-@app.before_request
-def _start_timer():
-    g._started = time.perf_counter()
-
-
-@app.after_request
-def _log_slow(response):
-    started = getattr(g, '_started', None)
-    if started is not None and request.path.startswith('/api/'):
-        ms = (time.perf_counter() - started) * 1000
-        queries = getattr(g, 'query_count', 0)
-        response.headers['Server-Timing'] = f'app;dur={ms:.0f}'  # shows in Chrome DevTools > Network > Timing
-        if ms > 200 or queries > 20:
-            print(f'SLOW  {request.method} {request.path}  {ms:.0f} ms  {queries} queries')
-    return response
-
-
-# Login system: sessions, the /api/auth/* endpoints and the guard that protects everything else
-init_auth(app)
+app.register_blueprint(bio_bp)    # fingerprint scanner webhook + live feed
+app.register_blueprint(adms_bp)   # ZKTeco push protocol (/iclock/*)
+install_timing(app)  # adds Server-Timing / X-DB-Queries headers and logs slow requests
+install_guard(app)  # every /api call needs a logged-in user (except login/setup/status/health/scanner punch)
 
 with app.app_context():
     # Lightweight migrations for existing databases (each runs in its own transaction)
@@ -60,8 +48,17 @@ with app.app_context():
         "ALTER TABLE employees ADD COLUMN IF NOT EXISTS route VARCHAR(100);",
         "ALTER TABLE employees ADD COLUMN IF NOT EXISTS sales_role VARCHAR(20);",
         "ALTER TABLE employees ADD COLUMN IF NOT EXISTS commission_rate NUMERIC(6,3) NOT NULL DEFAULT 0;",
+        "ALTER TABLE employees ADD COLUMN IF NOT EXISTS biometric_id VARCHAR(50);",
         # Fix rates that were stored as fractions (0.02) instead of percents (2). Safe to run every startup.
         "UPDATE employees SET commission_rate = commission_rate * 100 WHERE pay_type = 'commission' AND commission_rate > 0 AND commission_rate < 0.1;",
+        # Fingerprint sign-in / sign-out times
+        "ALTER TABLE attendance ADD COLUMN IF NOT EXISTS sign_in_time TIMESTAMP WITHOUT TIME ZONE;",
+        "ALTER TABLE attendance ADD COLUMN IF NOT EXISTS sign_out_time TIMESTAMP WITHOUT TIME ZONE;",
+        # Indexes for the date lookups (scan feed, route returns)
+        "CREATE INDEX IF NOT EXISTS ix_attendance_date ON attendance (year, month, day);",
+        "CREATE INDEX IF NOT EXISTS ix_route_returns_period ON route_daily_returns (year, month);",
+        # Login passwords (stored hashed)
+        "ALTER TABLE system_users ADD COLUMN IF NOT EXISTS password_hash VARCHAR(255);",
     ):
         try:
             with db.engine.begin() as conn:
@@ -69,10 +66,10 @@ with app.app_context():
         except Exception as e:
             print("Schema note:", e)
 
-    db.create_all()  # also creates the auth_logins table
+    db.create_all()
     seed_defaults()
 
-# Only these file types are served to the browser (keeps app.py, models.py, .secret_key etc. private)
+# Only these file types are served to the browser (keeps app.py, models.py etc. private)
 ALLOWED_STATIC_EXTENSIONS = {
     '.html', '.js', '.css', '.map', '.png', '.jpg', '.jpeg', '.gif', '.svg',
     '.ico', '.webp', '.woff', '.woff2', '.ttf',
@@ -81,33 +78,28 @@ ALLOWED_STATIC_EXTENSIONS = {
 
 @app.route('/')
 def serve_index():
-    # Visitors who are not logged in never get here: the guard in auth.py redirects them to /login.
-    with open(os.path.join(app.root_path, 'index.html'), encoding='utf-8') as f:
-        html = f.read()
-    # Adds the logout button / logins manager without you having to edit index.html
-    if 'auth.js' not in html:
-        html = html.replace('</body>', '  <script src="/auth.js"></script>\n</body>', 1)
-    return Response(html, mimetype='text/html')
+    if not current_user():
+        return redirect('/login')
+    return send_from_directory('.', 'index.html')
 
 
 @app.route('/login')
 def serve_login():
-    if current_login():
+    if current_user():
         return redirect('/')
-    return send_from_directory(app.root_path, 'login.html')
+    return send_from_directory('.', 'login.html')
 
 
 @app.route('/<path:path>')
 def serve_static(path):
     if path.startswith('api/'):
         abort(404)
-    if path == 'index.html':
-        return redirect('/')
-    if path == 'login.html':
-        return redirect('/login')
     if os.path.splitext(path)[1].lower() not in ALLOWED_STATIC_EXTENSIONS:
         abort(404)
-    return send_from_directory(app.root_path, path)
+    # The app page itself is private; the login page, scripts and styles are public
+    if path.lower() == 'index.html' and not current_user():
+        return redirect('/login')
+    return send_from_directory('.', path)
 
 
 @app.route('/api/health', methods=['GET'])
@@ -116,4 +108,6 @@ def health_check():
 
 
 if __name__ == '__main__':
-    app.run(debug=True, port=5000)
+    print(f"[biometric] Device key for the scanner webhook: {get_device_key()}")
+    # host 0.0.0.0 lets the fingerprint scanner (and other computers) on your network reach the system
+    app.run(debug=True, host='0.0.0.0', port=5000)

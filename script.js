@@ -22,11 +22,14 @@ let state = {
 const API_BASE = '/api';
 
 async function apiFetch(endpoint, options = {}) {
+  const t0 = performance.now();
   try {
     const response = await fetch(`${API_BASE}${endpoint}`, {
       headers: { 'Content-Type': 'application/json', ...options.headers },
       ...options
     });
+    logRequestTiming(endpoint, options, response, t0);
+    if (response.status === 401) { window.location.href = '/login'; return null; } // not logged in / session ended
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || 'Server error occurred');
     return data;
@@ -35,6 +38,30 @@ async function apiFetch(endpoint, options = {}) {
     alert(`Error: ${error.message}`);
     return null;
   }
+}
+
+// --- PERFORMANCE HELPERS ---
+// Slow things are written to the browser console (F12 -> Console) so they can be measured, not guessed at.
+function perfLog(label, t0) {
+  const ms = performance.now() - t0;
+  if (ms >= 50) console.info(`[perf] ${label}: ${Math.round(ms)}ms`);
+}
+
+function logRequestTiming(endpoint, options, response, t0) {
+  const total = performance.now() - t0;
+  if (total < 150) return;
+  const server = response.headers.get('Server-Timing') || 'n/a';
+  const queries = response.headers.get('X-DB-Queries') || '?';
+  console.info(`[perf] ${options.method || 'GET'} ${endpoint}: ${Math.round(total)}ms in the browser | server ${server} | ${queries} queries`);
+}
+
+// Wait until typing pauses before doing the work (stops a full rebuild on every keystroke)
+function debounce(fn, ms) {
+  let timer;
+  return (...args) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => fn(...args), ms);
+  };
 }
 
 // --- SMALL HELPERS ---
@@ -52,52 +79,89 @@ function fmtPct(fraction) {
 document.addEventListener('DOMContentLoaded', async () => {
   bindAdminButtons();
   bindPayslipDownloadButton();
+  document.addEventListener('click', onAttendanceClick);
+  await loadSession();          // who is logged in (sends you to the login page if nobody)
+  ensureDeviceIdField();        // "Scanner ID" box in the employee form
+  addBiometricAdminCard();      // Admin Panel -> Fingerprint Scanner
   await loadAppData();
   toggleSalesFields();
   renderCategoryPills();
+  await refreshScanFeed();      // today's fingerprint scans on the dashboard
+  startBiometricPolling();      // keeps the page up to date as people scan
 });
 
 async function loadRates() {
   try {
     const res = await fetch(`${API_BASE}/admin/statutory`);
+    if (res.status === 401) { window.location.href = '/login'; return; }
     if (res.ok) state.rates = { ...state.rates, ...(await res.json()) };
   } catch (err) {
     console.error('Could not load statutory rates:', err);
   }
 }
 
-async function loadAppData() {
-  // Fetch active employees from Flask backend
-  const empData = await apiFetch('/employees');
-  if (empData) state.employees = empData;
+let ratesLoaded = false;
+let fetchToken = 0; // lets a newer request win if answers arrive out of order
 
-  await loadRates();
-  await refreshCurrentView();
+// Fetch the employees, the statutory rates and the payroll AT THE SAME TIME (they used to run one after another)
+async function loadAppData() {
+  const t0 = performance.now();
+  const [empData] = await Promise.all([
+    apiFetch('/employees'),
+    ratesLoaded ? null : loadRates(),   // the rates rarely change, so they are only fetched once
+    fetchPayrollForCurrentSelection()
+  ]);
+  if (empData) {
+    state.employees = empData;
+    state.empIndex = new Map(empData.map(e => [e.id, e]));
+  }
+  ratesLoaded = true;
+  renderActiveTab();
+  perfLog('loadAppData (fetch + draw)', t0);
+}
+
+function getEmp(id) {
+  return state.empIndex ? state.empIndex.get(id) : state.employees.find(e => e.id === id);
+}
+
+function activeTabName() {
+  const el = document.querySelector('.tab-content.active');
+  return el ? el.id.replace('tab-', '') : 'dashboard';
+}
+
+// Only redraw the tab you are looking at; the others are drawn when you open them (showTab does that)
+function renderActiveTab() {
+  const tab = activeTabName();
+  if (tab === 'dashboard') renderDashboard();
+  else if (tab === 'employees') renderEmployeeTab();
+  else if (tab === 'payroll') renderPayrollTable();
+  else if (tab === 'reports') renderReportsTab();
 }
 
 async function refreshCurrentView() {
   await fetchPayrollForCurrentSelection();
-  renderDashboard();
-  renderEmployeeTab();
-  renderPayrollTable();
-  renderReportsTab();
+  renderActiveTab();
 }
 
 async function fetchPayrollForCurrentSelection() {
-  const period = `${state.currentYear}/${state.currentMonth}`;
-  // Payroll and (for Sales) the route sheet are independent, so ask for both at the same time
-  const [data, sheet] = await Promise.all([
-    apiFetch(`/payroll/${encodeURIComponent(state.selectedCategory)}/${period}`),
-    state.selectedCategory === 'Sales' ? apiFetch(`/sales/${period}`) : Promise.resolve(null)
-  ]);
+  const t0 = performance.now();
+  const token = ++fetchToken;
+  const isSales = state.selectedCategory === 'Sales';
+  const base = `${state.currentYear}/${state.currentMonth}`;
 
-  if (data && data.payroll) {
-    state.payrollData = data.payroll;
-  }
+  // For Sales the register and the route sheet are requested together
+  const [data, sheet] = await Promise.all([
+    apiFetch(`/payroll/${encodeURIComponent(state.selectedCategory)}/${base}`),
+    isSales ? apiFetch(`/sales/${base}`) : null
+  ]);
+  if (token !== fetchToken) return; // a newer request has started; ignore this older answer
+
+  if (data && data.payroll) state.payrollData = data.payroll;
   if (sheet && sheet.routes) {
     state.salesSheet = sheet.routes;
     state.fixedStaff = sheet.fixed_staff || [];
   }
+  perfLog(`fetch ${state.selectedCategory} data`, t0);
 }
 
 function switchPeriod() {
@@ -159,11 +223,10 @@ function renderDashboard() {
     const deptEmps = activeEmps.filter(e => e.category === dept);
     const card = document.createElement('div');
     card.className = `category-card cat-${dept}`;
-    card.onclick = async () => {
+    card.onclick = () => {
       state.selectedCategory = dept;
       renderCategoryPills();
-      await fetchPayrollForCurrentSelection();
-      showTab('payroll');
+      showTab('payroll'); // showTab loads the data (it used to be loaded twice)
     };
     card.innerHTML = `
       <h3>${dept} <i class="fa-solid fa-chevron-right" style="font-size:14px;"></i></h3>
@@ -202,7 +265,8 @@ function renderCategoryPills() {
   });
 }
 
-async function renderPayrollTable() {
+async function renderPayrollTable(withSales = true) {
+  const _t0 = performance.now();
   const catTitleEl = document.getElementById('payrollCategoryTitle');
   const periodBadgeEl = document.getElementById('payrollPeriodBadge');
   if (catTitleEl) catTitleEl.innerText = `${state.selectedCategory} Department`;
@@ -256,7 +320,7 @@ async function renderPayrollTable() {
   // Filter Employees by selected category & sort alphabetically
   const searchQ = state.attendanceSearch.trim().toLowerCase();
   const categoryPayroll = state.payrollData.filter(i => {
-    const emp = state.employees.find(e => e.id === i.employee_id);
+    const emp = getEmp(i.employee_id);
     if (!emp || emp.category !== state.selectedCategory) return false;
     return !searchQ
       || i.name.toLowerCase().includes(searchQ)
@@ -283,7 +347,7 @@ async function renderPayrollTable() {
       for (let d = 1; d <= numDays; d++) {
         const code = item.attendance[d] || '-';
         bodyHTML += `<td>
-          <div class="att-cell code-${code}" onclick="toggleAttendance('${escapeHtml(item.employee_id)}', ${d})">${code}</div>
+          <div class="att-cell code-${code}" title="${punchTitle(item.punches, d)}" data-emp="${escapeHtml(item.employee_id)}" data-day="${d}">${code}</div>
         </td>`;
       }
 
@@ -326,10 +390,17 @@ async function renderPayrollTable() {
 
   tbody.innerHTML = bodyHTML;
 
-  renderSalesSection();
+  if (withSales) renderSalesSection(); // searching the main table does not need the route sheet rebuilt
+  perfLog('draw payroll table', _t0);
 }
 
 // ASYNC API ACTIONS
+// One click handler for every attendance cell (instead of thousands of inline handlers)
+function onAttendanceClick(e) {
+  const cell = e.target.closest('.att-cell[data-emp]');
+  if (cell) return toggleAttendance(cell.dataset.emp, parseInt(cell.dataset.day, 10));
+}
+
 async function toggleAttendance(empId, day) {
   const res = await apiFetch('/attendance/toggle', {
     method: 'POST',
@@ -339,8 +410,16 @@ async function toggleAttendance(empId, day) {
   if (res && res.success) {
     await fetchPayrollForCurrentSelection();
     renderPayrollTable();
-    renderDashboard();
   }
+}
+
+// The server already sends back the person's new figures, so outside Sales no reload is needed
+function patchPayrollItem(empId, res) {
+  const item = state.payrollData.find(i => i.employee_id === empId);
+  if (!item) return false;
+  if (res.calculations) item.calculations = res.calculations;
+  if (res.received !== undefined) item.received = res.received;
+  return true;
 }
 
 async function updateManualInput(empId, field, val) {
@@ -351,9 +430,11 @@ async function updateManualInput(empId, field, val) {
   });
 
   if (res && res.success) {
-    await fetchPayrollForCurrentSelection();
+    // Sales also shows deductions / net pay in its route summary, so it reloads; other departments just update the row
+    if (state.selectedCategory === 'Sales' || !patchPayrollItem(empId, res)) {
+      await fetchPayrollForCurrentSelection();
+    }
     renderPayrollTable();
-    renderDashboard();
   }
 }
 
@@ -364,9 +445,8 @@ async function togglePaymentStatus(empId, currentStatus) {
   });
 
   if (res && res.success) {
-    await fetchPayrollForCurrentSelection();
-    renderPayrollTable();
-    renderDashboard();
+    if (!patchPayrollItem(empId, res)) await fetchPayrollForCurrentSelection();
+    renderPayrollTable(false); // "received" does not appear in the Sales route sheet
   }
 }
 
@@ -406,11 +486,13 @@ function renderEmployeeTab() {
   sortedEmps.forEach(emp => {
     const rateCell = emp.pay_type === 'commission'
       ? `Commission ${parseFloat(emp.commission_rate || 0)}%<br><small style="color:#64748b;">${escapeHtml(emp.route || '-')} &middot; ${escapeHtml(emp.sales_role || '-')}</small>`
-      : 'KES ' + formatKES(emp.daily_rate) + (emp.category === 'Sales' && emp.route
-          ? `<br><small style="color:#64748b;">${escapeHtml(emp.route)} &middot; Fixed rate${emp.commission_rate > 0 ? ' + ' + parseFloat(emp.commission_rate) + '% commission' : ''}</small>` : '');
+      : 'KES ' + formatKES(emp.daily_rate)
+          + (emp.category === 'Sales' && parseFloat(emp.commission_rate || 0) > 0 ? ` + ${parseFloat(emp.commission_rate)}% commission` : '')
+          + (emp.category === 'Sales' && emp.route
+              ? `<br><small style="color:#64748b;">${escapeHtml(emp.route)} &middot; Fixed rate</small>` : '');
 
     tableHTML += `<tr>
-      <td><strong>${escapeHtml(emp.id)}</strong></td>
+      <td><strong>${escapeHtml(emp.id)}</strong>${emp.biometric_id ? `<br><small style="color:#64748b;">Scanner ID: ${escapeHtml(emp.biometric_id)}</small>` : ''}</td>
       <td style="text-align:left;">${escapeHtml(emp.name)}</td>
       <td>${escapeHtml(emp.category)}</td>
       <td>${rateCell}</td>
@@ -447,7 +529,9 @@ function openEditEmployeeModal(empId) {
   document.getElementById('empPayType').value = emp.pay_type || 'daily';
   document.getElementById('empCommission').value = emp.commission_rate ? parseFloat(emp.commission_rate) : '';
   document.getElementById('empRoute').value = emp.route || '';
-  document.getElementById('empSalesRole').value = emp.sales_role || (emp.pay_type === 'commission' ? 'Driver' : '');
+  document.getElementById('empSalesRole').value = emp.sales_role || 'Driver';
+  const bioInput = document.getElementById('empBiometric');
+  if (bioInput) bioInput.value = emp.biometric_id || '';
   toggleSalesFields();
 
   document.getElementById('employeeModal').classList.add('active');
@@ -466,8 +550,7 @@ async function saveEmployee(event) {
   const active = document.getElementById('empActive').value === "true";
 
   const payType = document.getElementById('empPayType').value;
-  const isSales = category === 'Sales';
-  const isCommission = isSales && payType === 'commission';
+  const isCommission = category === 'Sales' && payType === 'commission';
 
   const payload = {
     id: code,
@@ -478,10 +561,10 @@ async function saveEmployee(event) {
     daily_rate: isCommission ? 0 : dailyRate,
     active,
     pay_type: isCommission ? 'commission' : 'daily',
-    // Sales staff (fixed-rate too) can have a route / shop, a role and a commission %
-    route: isSales ? document.getElementById('empRoute').value.trim() : null,
-    sales_role: isSales ? (document.getElementById('empSalesRole').value || null) : null,
-    commission_rate: isSales ? (parseFloat(document.getElementById('empCommission').value) || 0) : 0
+    route: category === 'Sales' ? (document.getElementById('empRoute').value.trim() || null) : null,
+    sales_role: isCommission ? document.getElementById('empSalesRole').value : null,
+    commission_rate: category === 'Sales' ? (parseFloat(document.getElementById('empCommission').value) || 0) : 0,
+    biometric_id: (document.getElementById('empBiometric')?.value || '').trim() || null
   };
 
   const res = await apiFetch('/employees/save', {
@@ -625,10 +708,10 @@ function ensureAttendanceSearchBar(thead) {
   const table = thead.closest('table');
   if (!table) return;
   const anchor = table.closest('.table-responsive') || table;
-  const renderSoon = debounce(() => renderPayrollTable(), 200);
+  const rerender = debounce(() => renderPayrollTable(false), 200); // redraw once typing pauses
   const wrap = buildSearchBar('attendanceSearch', 'Search employee name or ID...', false, value => {
     state.attendanceSearch = value;
-    renderSoon();
+    rerender();
   });
   anchor.parentNode.insertBefore(wrap, anchor);
 }
@@ -926,6 +1009,8 @@ async function manageSystemUsers() {
   await renderUsersModal();
 }
 
+const MAX_SYSTEM_USERS = 5; // keep in sync with MAX_SYSTEM_USERS in models.py
+
 async function renderUsersModal() {
   const users = await apiFetch('/admin/users');
   if (!users) {
@@ -933,47 +1018,86 @@ async function renderUsersModal() {
     return;
   }
 
+  const me = state.currentUser ? state.currentUser.id : null;
   const roleOptions = selected => USER_ROLES
     .map(r => `<option value="${r}" ${r === selected ? 'selected' : ''}>${r}</option>`).join('');
 
   const rows = users.map(u => `
     <tr>
-      <td style="padding:8px 6px;">${escapeHtml(u.username)}</td>
+      <td style="padding:8px 6px;">${escapeHtml(u.username)}${u.id === me ? ' <small style="color:#94a3b8;">(you)</small>' : ''}
+        ${u.has_password ? '' : '<div style="font-size:11px; color:#fbbf24;">no password set</div>'}</td>
       <td style="padding:8px 6px;">
         <select onchange="updateUserRole(${u.id}, this.value)" style="${ADMIN_INPUT_STYLE}">${roleOptions(u.role)}</select>
       </td>
-      <td style="padding:8px 6px; text-align:right;">
-        <button onclick="deleteSystemUser(${u.id}, '${escapeHtml(u.username).replace(/&#39;/g, '')}')" style="${ADMIN_BTN_STYLE} background:#b91c1c;">Delete</button>
+      <td style="padding:8px 6px; text-align:right; white-space:nowrap;">
+        <button data-name="${escapeHtml(u.username)}" onclick="showResetPasswordForm(${u.id}, this.dataset.name)" style="${ADMIN_BTN_STYLE} background:#475569;">Set password</button>
+        <button data-name="${escapeHtml(u.username)}" onclick="deleteSystemUser(${u.id}, this.dataset.name)" ${u.id === me ? 'disabled' : ''}
+          style="${ADMIN_BTN_STYLE} background:#b91c1c; ${u.id === me ? 'opacity:.4; cursor:not-allowed;' : ''}">Delete</button>
       </td>
     </tr>`).join('');
 
+  const addForm = users.length >= MAX_SYSTEM_USERS
+    ? `<p style="color:#fbbf24; font-size:13px; margin:0;">The limit of ${MAX_SYSTEM_USERS} user accounts has been reached. Delete an account to add another.</p>`
+    : `<h4 style="margin:0 0 8px;">Add User</h4>
+       <div style="display:flex; gap:8px; flex-wrap:wrap;">
+         <input id="newUserName" placeholder="Username" autocomplete="off" style="${ADMIN_INPUT_STYLE} flex:2; min-width:130px;">
+         <input id="newUserPassword" type="password" placeholder="Password (8+ characters)" autocomplete="new-password" style="${ADMIN_INPUT_STYLE} flex:2; min-width:150px;">
+         <select id="newUserRole" style="${ADMIN_INPUT_STYLE} flex:1; min-width:130px;">${roleOptions('Payroll Staff')}</select>
+         <button onclick="addSystemUser()" style="${ADMIN_BTN_STYLE} background:#1d4ed8;">Add</button>
+       </div>`;
+
   setAdminModalBody(`
+    <p style="font-size:13px; color:#94a3b8; margin:0 0 10px;">${users.length} of ${MAX_SYSTEM_USERS} login accounts used.</p>
     <table style="width:100%; border-collapse:collapse; margin-bottom:20px;">
       <thead><tr style="text-align:left; color:#94a3b8; font-size:13px;">
         <th style="padding:6px;">Username</th><th style="padding:6px;">Role</th><th></th>
       </tr></thead>
       <tbody>${rows || '<tr><td colspan="3" style="padding:12px; color:#94a3b8;">No users found.</td></tr>'}</tbody>
     </table>
-    <h4 style="margin:0 0 8px;">Add User</h4>
-    <div style="display:flex; gap:8px; flex-wrap:wrap;">
-      <input id="newUserName" placeholder="Username" style="${ADMIN_INPUT_STYLE} flex:2; min-width:140px;">
-      <select id="newUserRole" style="${ADMIN_INPUT_STYLE} flex:1; min-width:130px;">${roleOptions('Payroll Staff')}</select>
-      <button onclick="addSystemUser()" style="${ADMIN_BTN_STYLE} background:#1d4ed8;">Add</button>
-    </div>`);
+    ${addForm}`);
 }
 
 async function addSystemUser() {
   const username = document.getElementById('newUserName').value.trim();
+  const password = document.getElementById('newUserPassword').value;
   const role = document.getElementById('newUserRole').value;
   if (!username) {
     alert('Please enter a username.');
     return;
   }
+  if (password.length < 8) {
+    alert('The password must be at least 8 characters.');
+    return;
+  }
   const res = await apiFetch('/admin/users', {
     method: 'POST',
-    body: JSON.stringify({ username, role })
+    body: JSON.stringify({ username, role, password })
   });
   if (res && res.success) await renderUsersModal();
+}
+
+function showResetPasswordForm(id, username) {
+  setAdminModalBody(`
+    <p style="margin:0 0 10px;">New password for <strong>${escapeHtml(username)}</strong></p>
+    <input id="resetPwInput" type="password" placeholder="At least 8 characters" autocomplete="new-password" style="${ADMIN_INPUT_STYLE} margin-bottom:14px;">
+    <div style="display:flex; justify-content:flex-end; gap:8px;">
+      <button onclick="renderUsersModal()" style="${ADMIN_BTN_STYLE} background:#475569;">Back</button>
+      <button onclick="saveResetPassword(${id})" style="${ADMIN_BTN_STYLE} background:#1d4ed8;">Save password</button>
+    </div>`);
+  document.getElementById('resetPwInput')?.focus();
+}
+
+async function saveResetPassword(id) {
+  const password = document.getElementById('resetPwInput').value;
+  if (password.length < 8) {
+    alert('The password must be at least 8 characters.');
+    return;
+  }
+  const res = await apiFetch(`/admin/users/${id}`, { method: 'PUT', body: JSON.stringify({ password }) });
+  if (res && res.success) {
+    alert('Password updated.');
+    await renderUsersModal();
+  }
 }
 
 async function updateUserRole(id, role) {
@@ -1084,7 +1208,6 @@ function toggleSalesFields() {
   const payType = document.getElementById('empPayType');
   const salesFields = document.getElementById('salesFields');
   const rate = document.getElementById('empRate');
-  const role = document.getElementById('empSalesRole');
   if (!category || !salesFields) return;
 
   const isSales = category.value === 'Sales';
@@ -1093,26 +1216,16 @@ function toggleSalesFields() {
 
   const isCommission = isSales && payType && payType.value === 'commission';
 
-  // Sales staff (fixed-rate OR commission) can have a Commission %, a Route / shop and a Role
+  // Every Sales employee can have a commission % and a route/shop (fixed-rate staff earn it on top of
+  // their daily rate); only commission staff need a role on the route
   const commEl = document.getElementById('empCommission');
   if (commEl && commEl.closest('.form-group')) commEl.closest('.form-group').style.display = isSales ? '' : 'none';
   const routeEl = document.getElementById('empRoute');
   if (routeEl && routeEl.closest('.form-row')) routeEl.closest('.form-row').style.display = isSales ? '' : 'none';
+  const roleEl = document.getElementById('empSalesRole');
+  if (roleEl && roleEl.closest('.form-group')) roleEl.closest('.form-group').style.display = isCommission ? '' : 'none';
 
-  // Fixed-rate staff may have no role, so add a "None" choice for them; commission staff must pick one
-  if (role) {
-    let none = [...role.options].find(o => o.value === '');
-    if (!none) {
-      none = document.createElement('option');
-      none.value = '';
-      none.textContent = '-- None (fixed-rate staff) --';
-      role.insertBefore(none, role.firstChild);
-    }
-    none.disabled = !!isCommission;
-    if (isCommission && role.value === '') role.value = 'Driver';
-  }
-
-  // Commission-only staff have no daily rate
+  // Commission staff have no daily rate
   if (rate) {
     rate.readOnly = isCommission;
     if (isCommission) rate.value = 0;
@@ -1127,38 +1240,28 @@ function toggleSalesFields() {
 }
 
 // Fixed-rate Sales staff (e.g. Nicholas Kibet at NAROK SHOP, Dominic Kibet at KISII SHOP: KES 520/day)
+// They are paid their daily rate on every day marked P, PLUS a commission % of their shop's returns on those days.
 function fixedStaffHTML() {
   const staff = state.fixedStaff || [];
   if (staff.length === 0) return '';
-  const sum = key => staff.reduce((t, s) => t + (Number(s[key]) || 0), 0);
   const rows = staff.map(s => `<tr>
     <td style="text-align:left; font-weight:600;">${escapeHtml(s.shop || '-')}</td>
     <td style="text-align:left;">${escapeHtml(s.name)}</td>
-    <td><input type="number" class="table-input" style="width:70px;" min="0" step="1" value="${s.daily_rate}" onchange="saveEmployeeRate('${escapeHtml(s.employee_id)}', this.value)"></td>
+    <td><input type="number" class="table-input" style="width:70px;" min="0" step="1" value="${s.daily_rate}" onchange="saveEmployeeRate('${escapeHtml(s.employee_id)}', this.value, 'daily')"></td>
+    <td><input type="number" class="table-input" style="width:60px;" min="0" max="100" step="0.01" value="${parseFloat(s.commission_rate || 0)}" onchange="saveEmployeeRate('${escapeHtml(s.employee_id)}', this.value, 'commission')"> %</td>
     <td>${s.paid_days}</td>
     <td>${formatKES(s.basic_pay)}</td>
-    <td><input type="number" class="table-input" style="width:60px;" min="0" max="100" step="0.01" value="${parseFloat(s.commission_rate || 0)}" onchange="saveEmployeeRate('${escapeHtml(s.employee_id)}', this.value, 'commission_rate')"> %</td>
-    <td style="color:#15803d;">${formatKES(s.commission)}</td>
+    <td style="font-weight:600; color:#15803d;">${formatKES(s.commission)}</td>
     <td style="color:#b91c1c;">${formatKES(s.deductions)}</td>
     <td style="font-weight:700; color:#15803d; background:#dcfce7;">${formatKES(s.net_pay)}</td>
   </tr>`).join('');
   return `
     <h3 style="margin:24px 0 8px;">Fixed-Rate Shop Staff</h3>
-    <p style="font-size:13px; color:#64748b; margin:0 0 12px;">Paid a fixed daily rate (KES) for each day marked P, plus their Commission % of the shop's returns on those days. The commission tables above show that commission only. Mark attendance in the main table above.</p>
+    <p style="font-size:13px; color:#64748b; margin:0 0 12px;">Paid a fixed daily rate (KES) for each day marked P, plus a commission % of their shop's returns on those days (leave the % at 0 for no commission). Mark attendance in the main table above.</p>
     <div class="table-responsive">
       <table class="payroll-table">
-        <thead><tr><th>Shop</th><th>Name</th><th>Fixed Rate (KES/day)</th><th>Days Paid</th><th>Fixed Pay</th><th>Commission %</th><th>Commission</th><th>Deductions</th><th>Net Pay</th></tr></thead>
-        <tbody>
-          ${rows}
-          <tr style="font-weight:700; background:#f1f5f9;">
-            <td colspan="4" style="text-align:right;">TOTAL</td>
-            <td>${formatKES(sum('basic_pay'))}</td>
-            <td></td>
-            <td style="color:#15803d;">${formatKES(sum('commission'))}</td>
-            <td style="color:#b91c1c;">${formatKES(sum('deductions'))}</td>
-            <td style="color:#15803d;">${formatKES(sum('net_pay'))}</td>
-          </tr>
-        </tbody>
+        <thead><tr><th>Shop</th><th>Name</th><th>Daily Rate (KES)</th><th>Commission %</th><th>Days Paid</th><th>Basic Pay</th><th>Commission</th><th>Deductions</th><th>Net Pay</th></tr></thead>
+        <tbody>${rows}</tbody>
       </table>
     </div>`;
 }
@@ -1179,24 +1282,21 @@ function filterSalesRoutes(routes, query) {
   return out;
 }
 
-// Waits until typing pauses before redrawing, so each keystroke does not rebuild every table
-function debounce(fn, ms) {
-  let timer;
-  return (...args) => {
-    clearTimeout(timer);
-    timer = setTimeout(() => fn(...args), ms);
-  };
-}
-
-const renderSalesSectionSoon = debounce(() => renderSalesSection(), 200);
+const redrawSalesSection = debounce(() => renderSalesSection(), 200);
 
 function onSalesSearch(kind, value) {
   if (kind === 'route') state.routeSearch = value;
   else state.summarySearch = value;
-  renderSalesSectionSoon(); // the box is rebuilt on each render, so renderSalesSection puts the cursor back
+  redrawSalesSection(); // waits for typing to pause; the box is rebuilt, so renderSalesSection puts the cursor back
 }
 
 function renderSalesSection() {
+  const t0 = performance.now();
+  renderSalesSectionInner();
+  perfLog('draw Sales route sheet', t0);
+}
+
+function renderSalesSectionInner() {
   const thead = document.getElementById('payrollTableHeader');
   const table = thead ? thead.closest('table') : null;
   if (!table) return;
@@ -1238,7 +1338,8 @@ function renderSalesSection() {
     <p style="font-size:13px; color:#64748b; margin:0 0 12px;">
       Enter the money each route returned every day. Each driver and sales person earns their commission % of that
       day's returns only on days they are marked <strong>P</strong> (Present), so if one is absent the other still earns.
-      Fixed-rate shop staff are listed here with their commission only; their fixed rate, deductions and net pay are in the Fixed-Rate Shop Staff table at the bottom.
+      Fixed-rate shop staff (shown with a KES rate) are paid their daily rate for every day marked <strong>P</strong>,
+      plus their commission % of the shop's returns on those days.
       Click a P / A cell to change attendance. Routes come from the Employee Register
       (Category: Sales, Pay Type: Commission, then set a Route, Role and Commission %).
     </p>`;
@@ -1286,7 +1387,7 @@ function renderSalesSection() {
 
   // --- Monthly Commission Summary table ---
   let summaryRows = '';
-  let totalDrivers = 0, totalSales = 0, totalFixed = 0;
+  let totalDrivers = 0, totalSales = 0, totalFixed = 0, totalFixedPay = 0;
   if (summaryRoutes.length === 0) {
     summaryRows = `<tr><td colspan="8" style="padding:16px; color:#64748b; text-align:left;">No routes or people match "${escapeHtml(state.summarySearch.trim())}".</td></tr>`;
   }
@@ -1301,7 +1402,7 @@ function renderSalesSection() {
       return;
     }
     people.forEach((p, i) => {
-      if (p.fixed) totalFixed += p.total;
+      if (p.fixed) { totalFixed += p.total; totalFixedPay += p.fixed_pay; }
       else if (p.role === 'Driver') totalDrivers += p.total;
       else totalSales += p.total;
       summaryRows += `<tr>
@@ -1309,10 +1410,10 @@ function renderSalesSection() {
                      <td rowspan="${span}">${formatKES(route.total_returns)}</td>` : ''}
         <td>${escapeHtml(p.role || '-')}</td>
         <td style="text-align:left;">${escapeHtml(p.name)}</td>
-        <td>${p.fixed ? parseFloat(p.commission_rate || 0) : parseFloat(p.rate)}%</td>
-        <td style="font-weight:700; color:#15803d;">${formatKES(p.total)}</td>
-        <td style="color:#b91c1c;">${p.fixed ? '-' : formatKES(p.deductions)}</td>
-        <td style="font-weight:700; color:#15803d; background:#dcfce7;">${p.fixed ? '-' : formatKES(p.net_pay)}</td>
+        <td>${p.fixed ? `KES ${parseFloat(p.rate)}/day${p.commission_rate ? ` + ${parseFloat(p.commission_rate)}%` : ''}` : `${parseFloat(p.rate)}%`}</td>
+        <td style="font-weight:700; color:#15803d;">${formatKES(p.total)}${p.fixed ? `<div style="font-size:10px; font-weight:500; color:#64748b;">+ KES ${formatKES(p.fixed_pay)} fixed pay</div>` : ''}</td>
+        <td style="color:#b91c1c;">${formatKES(p.deductions)}</td>
+        <td style="font-weight:700; color:#15803d; background:#dcfce7;">${formatKES(p.net_pay)}</td>
       </tr>`;
     });
   });
@@ -1347,8 +1448,13 @@ function renderSalesSection() {
             <td colspan="2"></td>
           </tr>
           <tr style="font-weight:700; background:#f1f5f9;">
-            <td colspan="5" style="text-align:right;">Commission earned by fixed-rate shop staff (their fixed pay is in the table below)</td>
+            <td colspan="5" style="text-align:right;">Total commission earned by fixed-rate shop staff</td>
             <td style="color:#15803d;">${formatKES(totalFixed)}</td>
+            <td colspan="2"></td>
+          </tr>
+          <tr style="font-weight:700; background:#f1f5f9;">
+            <td colspan="5" style="text-align:right;">Total fixed pay (fixed-rate shop staff)</td>
+            <td style="color:#15803d;">${formatKES(totalFixedPay)}</td>
             <td colspan="2"></td>
           </tr>
         </tbody>
@@ -1373,29 +1479,36 @@ function renderSalesSection() {
 }
 
 function salesPersonRow(person, numDays) {
+  const id = escapeHtml(person.employee_id);
   let cells = '';
   for (let d = 1; d <= numDays; d++) {
     const code = person.attendance[d] || '-';
-    const earned = person.daily[d];
+    const earned = person.daily[d]; // commission earned that day
+    // fixed-rate staff: show their daily rate on present days, and any commission as "+amount"
+    const fixedLine = person.fixed && code === 'P'
+      ? `<div style="font-size:11px; color:#64748b;">${fmtMoney(person.rate)}</div>` : '';
+    const commLine = earned
+      ? `<div style="font-size:11px; font-weight:600; color:#15803d;">${person.fixed ? '+' : ''}${fmtMoney(earned)}</div>` : '';
     cells += `<td style="text-align:center;">
-      <div class="att-cell code-${code}" onclick="toggleAttendance('${escapeHtml(person.employee_id)}', ${d})">${code}</div>
-      <div style="font-size:11px; font-weight:600; color:#15803d; min-height:14px; margin-top:2px;">${earned ? fmtMoney(earned) : ''}</div>
+      <div class="att-cell code-${code}" title="${punchTitle(person.punches, d)}" data-emp="${id}" data-day="${d}">${code}</div>
+      <div style="min-height:14px; margin-top:2px;">${fixedLine}${commLine}</div>
     </td>`;
   }
 
-  // This table shows COMMISSION only. Fixed-rate staff are listed with their commission %; their fixed rate,
-  // deductions and net pay are in the Fixed-Rate Shop Staff table at the bottom.
-  const id = escapeHtml(person.employee_id);
-  const pct = person.fixed ? parseFloat(person.commission_rate || 0) : parseFloat(person.rate);
-  const field = person.fixed ? ", 'commission_rate'" : '';
-  const rateCell = `<td><input type="number" class="table-input" style="width:60px;" min="0" max="100" step="0.01" value="${pct}" onchange="saveEmployeeRate('${id}', this.value${field})"> %</td>`;
+  // Commission staff: a % box. Fixed-rate staff: a KES-per-day box AND a commission % box.
+  const rateCell = person.fixed
+    ? `<td style="white-space:nowrap;">KES <input type="number" class="table-input" style="width:64px;" min="0" step="1" value="${parseFloat(person.rate)}" onchange="saveEmployeeRate('${id}', this.value, 'daily')"> <small>/day</small><br>
+        + <input type="number" class="table-input" style="width:56px; margin-top:4px;" min="0" max="100" step="0.01" value="${parseFloat(person.commission_rate || 0)}" onchange="saveEmployeeRate('${id}', this.value, 'commission')"> %</td>`
+    : `<td><input type="number" class="table-input" style="width:60px;" min="0" max="100" step="0.01" value="${parseFloat(person.rate)}" onchange="saveEmployeeRate('${id}', this.value, 'commission')"> %</td>`;
+
+  const monthTotal = person.fixed ? person.fixed_pay + person.total : person.total;
 
   return `<tr>
     <td style="font-weight:600;">${escapeHtml(person.role || '-')}</td>
     <td style="text-align:left;">${escapeHtml(person.name)}</td>
     ${rateCell}
     ${cells}
-    <td style="font-weight:700; color:#15803d; background:#dcfce7;">${formatKES(person.total)}</td>
+    <td style="font-weight:700; color:#15803d; background:#dcfce7;">${formatKES(monthTotal)}</td>
   </tr>`;
 }
 
@@ -1421,7 +1534,6 @@ async function saveRouteReturn(routeIdx, day, value) {
   await fetchPayrollForCurrentSelection();
   if (pendingReturnSaves > 0) return;
   renderPayrollTable();
-  renderDashboard();
 }
 
 
@@ -1429,26 +1541,25 @@ async function saveRouteReturn(routeIdx, day, value) {
 // EDITABLE RATES + JUMP ARROWS
 // ==========================================================
 // Rate cell in the main table, editable in every department: commission % for commission staff,
-// daily rate for everyone else.
+// daily rate for everyone else (plus a commission % box for fixed-rate Sales staff).
 function rateCellHTML(item, calc, isSales) {
   const id = escapeHtml(item.employee_id);
-  const emp = state.employees.find(e => e.id === item.employee_id);
+  const emp = getEmp(item.employee_id);
   if (calc.pay_type === 'commission') {
-    return `<td style="background:#f1f5f9;"><input type="number" class="table-input" style="width:60px;" min="0" max="100" step="0.01" value="${parseFloat(emp ? emp.commission_rate : 0)}" onchange="saveEmployeeRate('${id}', this.value)"> %</td>`;
+    return `<td style="background:#f1f5f9;"><input type="number" class="table-input" style="width:60px;" min="0" max="100" step="0.01" value="${parseFloat(emp ? emp.commission_rate : 0)}" onchange="saveEmployeeRate('${id}', this.value, 'commission')"> %</td>`;
   }
-  // Fixed-rate staff. In Sales they can also have a Commission % on top of the daily rate.
-  const commission = isSales
-    ? `<br>+ <input type="number" class="table-input" style="width:60px;" min="0" max="100" step="0.01" value="${parseFloat(emp ? emp.commission_rate : 0) || 0}" onchange="saveEmployeeRate('${id}', this.value, 'commission_rate')"> %`
+  const commissionBox = isSales
+    ? ` + <input type="number" class="table-input" style="width:56px;" min="0" max="100" step="0.01" value="${parseFloat(emp ? emp.commission_rate : 0)}" onchange="saveEmployeeRate('${id}', this.value, 'commission')"> %`
     : '';
-  return `<td style="background:#f1f5f9;">KES <input type="number" class="table-input" style="width:70px;" min="0" step="1" value="${calc.daily_rate}" onchange="saveEmployeeRate('${id}', this.value)"> <small>/ ${calc.paid_days}d</small>${commission}</td>`;
+  return `<td style="background:#f1f5f9; white-space:nowrap;">KES <input type="number" class="table-input" style="width:70px;" min="0" step="1" value="${calc.daily_rate}" onchange="saveEmployeeRate('${id}', this.value, 'daily')"> <small>/ ${calc.paid_days}d</small>${commissionBox}</td>`;
 }
 
-// Saved on the employee, so the Employee Register shows the new rate too
+// Saved on the employee, so the Employee Register shows the new rate too.
+// field: 'commission' (a % of the route/shop returns) or 'daily' (KES per day)
 async function saveEmployeeRate(empId, val, field) {
   const emp = state.employees.find(e => e.id === empId);
   const num = parseFloat(val);
-  // A percentage: commission staff's rate, or the commission % box of a fixed-rate Sales employee
-  const isPercent = field === 'commission_rate' || (emp && emp.pay_type === 'commission');
+  const isPercent = field === 'commission' || (!field && emp && emp.pay_type === 'commission');
 
   if (Number.isNaN(num) || num < 0 || (isPercent && num > 100)) {
     alert(isPercent ? 'Enter a commission between 0 and 100.' : 'Enter a valid daily rate.');
@@ -1456,24 +1567,10 @@ async function saveEmployeeRate(empId, val, field) {
     return;
   }
 
-  const body = { employee_id: empId, year: state.currentYear, month: state.currentMonth, rate: num };
-  if (field) body.field = field;
-
-  const res = await apiFetch('/employees/rate', {
-    method: 'POST',
-    body: JSON.stringify(body)
-  });
-  if (res && res.success) {
-    // Keep the local copy in step instead of reloading every employee and every tab
-    if (emp) {
-      if (field === 'commission_rate' || emp.pay_type === 'commission') emp.commission_rate = num;
-      else emp.daily_rate = num;
-    }
-    await fetchPayrollForCurrentSelection();
-    renderEmployeeTab();
-    renderPayrollTable();
-    renderDashboard();
-  }
+  const payload = { employee_id: empId, year: state.currentYear, month: state.currentMonth, rate: num };
+  if (field) payload.field = field;
+  const res = await apiFetch('/employees/rate', { method: 'POST', body: JSON.stringify(payload) });
+  if (res && res.success) await loadAppData(); // refreshes the register, both tables and totals
 }
 
 // One arrow at each end of the screen. Each press moves the tables a bit in the direction the arrow
@@ -1521,4 +1618,223 @@ function updateJumpArrows(tabName) {
   const show = tabName === 'payroll';
   document.getElementById('jumpLeftBtn').classList.toggle('show', show);
   document.getElementById('jumpRightBtn').classList.toggle('show', show);
+}
+
+
+// ==========================================================
+// LOGIN SESSION
+// ==========================================================
+async function loadSession() {
+  try {
+    const res = await fetch(`${API_BASE}/auth/me`);
+    if (res.status === 401) { window.location.href = '/login'; return; }
+    const data = await res.json();
+    state.currentUser = data.user;
+  } catch (err) {
+    console.error('Could not load session:', err);
+    return;
+  }
+  renderSessionBar();
+  // Only Administrators get the Admin Panel
+  if (state.currentUser && state.currentUser.role !== 'Administrator') {
+    const adminTab = document.getElementById('nav-admin');
+    if (adminTab) adminTab.style.display = 'none';
+  }
+}
+
+function renderSessionBar() {
+  const host = document.querySelector('.header-controls');
+  if (!host || !state.currentUser) return;
+  let bar = document.getElementById('sessionBar');
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.id = 'sessionBar';
+    bar.style.cssText = 'display:flex; align-items:center; gap:8px; color:#e2e8f0; font-size:13px; flex-wrap:wrap;';
+    host.insertBefore(bar, host.firstChild);
+  }
+  bar.innerHTML = `
+    <span><i class="fa-solid fa-circle-user"></i> ${escapeHtml(state.currentUser.username)}
+      <small style="color:#94a3b8;">(${escapeHtml(state.currentUser.role)})</small></span>
+    <button class="btn btn-sm btn-secondary" onclick="openChangePasswordModal()"><i class="fa-solid fa-key"></i> Password</button>
+    <button class="btn btn-sm btn-secondary" onclick="logout()"><i class="fa-solid fa-right-from-bracket"></i> Log out</button>`;
+}
+
+async function logout() {
+  try { await fetch(`${API_BASE}/auth/logout`, { method: 'POST' }); } catch (err) { /* leave anyway */ }
+  window.location.href = '/login';
+}
+
+function openChangePasswordModal() {
+  openAdminModal('Change My Password', `
+    <input id="pwCurrent" type="password" placeholder="Current password" autocomplete="current-password" style="${ADMIN_INPUT_STYLE} margin-bottom:10px;">
+    <input id="pwNew" type="password" placeholder="New password (8+ characters)" autocomplete="new-password" style="${ADMIN_INPUT_STYLE} margin-bottom:10px;">
+    <input id="pwConfirm" type="password" placeholder="Repeat new password" autocomplete="new-password" style="${ADMIN_INPUT_STYLE} margin-bottom:14px;">
+    <div style="display:flex; justify-content:flex-end; gap:8px;">
+      <button onclick="closeAdminModal()" style="${ADMIN_BTN_STYLE} background:#475569;">Cancel</button>
+      <button onclick="saveOwnPassword()" style="${ADMIN_BTN_STYLE} background:#1d4ed8;">Change password</button>
+    </div>`);
+}
+
+async function saveOwnPassword() {
+  const current = document.getElementById('pwCurrent').value;
+  const next = document.getElementById('pwNew').value;
+  const confirmPw = document.getElementById('pwConfirm').value;
+  if (next.length < 8) { alert('The new password must be at least 8 characters.'); return; }
+  if (next !== confirmPw) { alert('The two new passwords do not match.'); return; }
+  const res = await apiFetch('/auth/password', {
+    method: 'POST',
+    body: JSON.stringify({ current_password: current, new_password: next })
+  });
+  if (res && res.success) {
+    closeAdminModal();
+    alert('Password changed.');
+  }
+}
+
+
+// ==========================================================
+// FINGERPRINT SCANNER
+// ==========================================================
+// A scan marks the person Present and records sign-in (first scan) / sign-out (last scan) times.
+let lastScanStamp;        // newest scan time seen, so we only refresh when something new arrives
+let biometricTimer = null;
+
+function punchTitle(punches, day) {
+  const p = punches && punches[day];
+  if (!p) return '';
+  return `Signed in ${p.in}${p.out ? ' | Signed out ' + p.out : ''}`;
+}
+
+// A quiet fetch for background polling (no error pop-ups)
+async function quietFetch(endpoint) {
+  try {
+    const res = await fetch(`${API_BASE}${endpoint}`);
+    if (res.status === 401) { window.location.href = '/login'; return null; }
+    if (!res.ok) return null;
+    return await res.json();
+  } catch (err) {
+    return null;
+  }
+}
+
+// "Scanner ID" box in the employee form: the user number the person was enrolled under on the scanner
+function ensureDeviceIdField() {
+  if (document.getElementById('empBiometric')) return;
+  const codeInput = document.getElementById('empCode');
+  const codeGroup = codeInput ? codeInput.closest('.form-group') : null;
+  if (!codeGroup) return;
+  const group = document.createElement('div');
+  group.className = 'form-group';
+  group.innerHTML = `
+    <label>Scanner ID (fingerprint user number)</label>
+    <input type="text" id="empBiometric" placeholder="e.g. 15 - leave blank to use the Employee ID Code" autocomplete="off">`;
+  codeGroup.insertAdjacentElement('afterend', group);
+}
+
+function ensureScanFeed() {
+  let feed = document.getElementById('scanFeed');
+  if (feed) return feed;
+  const grid = document.getElementById('categoriesGrid');
+  if (!grid) return null;
+  feed = document.createElement('div');
+  feed.id = 'scanFeed';
+  feed.className = 'panel';
+  feed.style.marginTop = '24px';
+  grid.insertAdjacentElement('afterend', feed);
+  return feed;
+}
+
+function renderScanFeed(data) {
+  const feed = ensureScanFeed();
+  if (!feed) return;
+  const rows = data.rows || [];
+  const scanned = rows.filter(r => r.sign_in).length;
+
+  const body = rows.length === 0
+    ? `<tr><td colspan="5" style="padding:16px; color:#64748b; text-align:left;">Nobody has scanned in today yet.</td></tr>`
+    : rows.map(r => `<tr>
+        <td style="text-align:left; font-weight:600;">${escapeHtml(r.name)}</td>
+        <td>${escapeHtml(r.category)}</td>
+        <td style="color:#15803d; font-weight:600;">${r.sign_in ? escapeHtml(r.sign_in) : '-'}</td>
+        <td style="color:#b45309; font-weight:600;">${r.sign_out ? escapeHtml(r.sign_out) : '-'}</td>
+        <td><span class="att-cell code-${escapeHtml(r.code)}" style="width:auto; padding:0 10px; cursor:default;">${escapeHtml(r.code)}</span></td>
+      </tr>`).join('');
+
+  feed.innerHTML = `
+    <h3 style="margin:0 0 4px;"><i class="fa-solid fa-fingerprint"></i> Today's Attendance (fingerprint scans)</h3>
+    <p style="font-size:13px; color:#64748b; margin:0 0 12px;">${escapeHtml(data.date)} &middot; ${scanned} signed in. Updates by itself when someone scans.</p>
+    <div class="table-responsive" style="max-height:340px; overflow-y:auto;">
+      <table class="payroll-table">
+        <thead><tr><th>Employee</th><th>Department</th><th>Signed in</th><th>Signed out</th><th>Status</th></tr></thead>
+        <tbody>${body}</tbody>
+      </table>
+    </div>`;
+}
+
+function isUserEditing() {
+  if (document.getElementById('employeeModal')?.classList.contains('active')) return true;
+  if (document.getElementById('adminModalOverlay')) return true;
+  const a = document.activeElement;
+  return !!(a && ['INPUT', 'SELECT', 'TEXTAREA'].includes(a.tagName));
+}
+
+async function refreshScanFeed() {
+  const data = await quietFetch('/biometric/today');
+  if (!data) return;
+  renderScanFeed(data);
+
+  if (lastScanStamp === undefined) { lastScanStamp = data.latest; return; } // first load
+  if (data.latest === lastScanStamp) return;
+
+  // Someone scanned: refresh the tables, but never while the user is typing in a box
+  if (isUserEditing()) return; // try again on the next poll
+  lastScanStamp = data.latest;
+  await refreshCurrentView();
+}
+
+function startBiometricPolling() {
+  if (biometricTimer) return;
+  biometricTimer = setInterval(() => { if (!document.hidden) refreshScanFeed(); }, 15000);
+}
+
+// Admin Panel -> Fingerprint Scanner card
+function addBiometricAdminCard() {
+  if (document.getElementById('biometricCard')) return;
+  const firstCard = document.querySelector('#tab-admin .summary-card');
+  if (!firstCard || !firstCard.parentElement) return;
+  const card = document.createElement('div');
+  card.className = 'summary-card';
+  card.id = 'biometricCard';
+  card.innerHTML = `
+    <h3><i class="fa-solid fa-fingerprint"></i> Fingerprint Scanner</h3>
+    <p style="color:#64748b; font-size:13px; margin: 10px 0;">Connect a scanner so a scan marks the employee Present and records sign-in and sign-out times.</p>
+    <button class="btn btn-primary btn-sm" onclick="showBiometricSetup()">Setup Details</button>`;
+  firstCard.parentElement.appendChild(card);
+}
+
+async function showBiometricSetup() {
+  openAdminModal('Fingerprint Scanner Setup', '<p>Loading...</p>');
+  const info = await apiFetch('/biometric/setup-info');
+  if (!info) {
+    setAdminModalBody('<p>Could not load the scanner details.</p>');
+    return;
+  }
+  const code = text => `<code style="background:#0f172a; padding:2px 8px; border-radius:6px; user-select:all;">${escapeHtml(text)}</code>`;
+  const devices = info.devices.length
+    ? info.devices.map(d => `<li>${code(d.serial)} <small style="color:#94a3b8;">${d.last_seen ? 'last contact ' + escapeHtml(d.last_seen) : 'not connected yet'}</small></li>`).join('')
+    : '<li style="color:#94a3b8;">No scanner has connected yet. The first one to connect is registered automatically.</li>';
+
+  setAdminModalBody(`
+    <h4 style="margin:0 0 6px;">ZKTeco-type scanners (push / ADMS / cloud server)</h4>
+    <p style="font-size:13px; color:#cbd5e1; margin:0 0 6px;">On the scanner, open the Cloud Server / ADMS settings and enter:</p>
+    <ul style="font-size:13px; color:#cbd5e1; margin:0 0 14px 18px; line-height:1.8;">
+      <li>Server address: ${code(info.lan_ip)}</li>
+      <li>Server port: ${code(info.port)}</li>
+      <li>Enable the cloud server / ADMS option</li>
+    </ul>
+    <h4 style="margin:0 0 6px;">Other scanners (web hook)</h4>
+    <p style="font-size:13px; color:#cbd5e1; margin:0 0 6px;">POST to ${code(info.punch_url)} with the header ${code('X-Device-Key: ' + info.api_key)} and JSON like ${code('{"employee_id":"15","timestamp":"2026-11-23 06:28:10"}')}.</p>
+    <h4 style="margin:14px 0 6px;">Registered scanners</h4>
+    <ul style="font-size:13px; margin:0 0 14px 18px; line-height:1.8;">${devices}</ul>
+    <p style="font-size:12px; color:#94a3b8; margin:0;">Each employee is matched by the Scanner ID in the Employee Register (or by the Employee ID Code if no Scanner ID is set). Keep the device key private.</p>`);
 }

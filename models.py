@@ -1,10 +1,15 @@
 from datetime import datetime
 from decimal import Decimal
 from flask_sqlalchemy import SQLAlchemy
+from werkzeug.security import check_password_hash, generate_password_hash
 
 db = SQLAlchemy()
 
 VALID_ROLES = ["Administrator", "Payroll Staff", "Management"]
+
+# Login limits
+MAX_SYSTEM_USERS = 5        # only this many user accounts can exist / log in
+MIN_PASSWORD_LENGTH = 8
 
 # 'daily' = fixed daily rate, 'commission' = paid from route commissions (Sales department only)
 PAY_TYPES = ("daily", "commission")
@@ -33,6 +38,9 @@ class Employee(db.Model):
     route = db.Column(db.String(100), nullable=True)
     sales_role = db.Column(db.String(20), nullable=True)  # 'Driver' or 'Salesperson'
     commission_rate = db.Column(db.Numeric(6, 3), nullable=False, default=0, server_default='0')
+    # The user number this person was enrolled under on the fingerprint scanner
+    # (leave empty when the scanner uses the Employee ID Code itself)
+    biometric_id = db.Column(db.String(50), nullable=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     # Relationships
     attendance_records = db.relationship('Attendance', backref='employee', lazy=True, cascade='all, delete-orphan')
@@ -51,10 +59,14 @@ class Attendance(db.Model):
     month = db.Column(db.Integer, nullable=False)
     day = db.Column(db.Integer, nullable=False)
     code = db.Column(db.String(5), nullable=False, default='-')  # P, O, A, -
+    # Filled automatically by fingerprint scans: first scan of the day = sign in, last scan = sign out
+    sign_in_time = db.Column(db.DateTime, nullable=True)
+    sign_out_time = db.Column(db.DateTime, nullable=True)
 
     # Business Rule: Prevent duplicate attendance records for the same employee on the same date
     __table_args__ = (
         db.UniqueConstraint('employee_id', 'year', 'month', 'day', name='uq_employee_date_attendance'),
+        db.Index('ix_attendance_date', 'year', 'month', 'day'),  # "who scanned today" lookups
     )
 
 
@@ -103,6 +115,7 @@ class RouteDailyReturn(db.Model):
 
     __table_args__ = (
         db.UniqueConstraint('route', 'year', 'month', 'day', name='uq_route_daily_return'),
+        db.Index('ix_route_returns_period', 'year', 'month'),  # a month's returns in one lookup
     )
 
 
@@ -110,11 +123,19 @@ class RouteDailyReturn(db.Model):
 # ADMIN MODELS
 # ==========================================
 class SystemUser(db.Model):
+    """A person who can log in. At most MAX_SYSTEM_USERS accounts are allowed."""
     __tablename__ = 'system_users'
 
     id = db.Column(db.Integer, primary_key=True)
     username = db.Column(db.String(100), unique=True, nullable=False)
     role = db.Column(db.String(50), nullable=False, default='Payroll Staff')
+    password_hash = db.Column(db.String(255), nullable=True)  # never store the plain password
+
+    def set_password(self, password):
+        self.password_hash = generate_password_hash(password)
+
+    def check_password(self, password):
+        return bool(self.password_hash) and check_password_hash(self.password_hash, password)
 
 
 class StatutorySetting(db.Model):
@@ -142,6 +163,7 @@ def seed_defaults():
             db.session.add(StatutorySetting(key=key, value=value))
 
     if SystemUser.query.count() == 0:
+        # No password yet: the login page asks for one the first time it is opened
         db.session.add(SystemUser(username='admin', role='Administrator'))
 
     db.session.commit()
