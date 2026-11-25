@@ -84,17 +84,19 @@ async function refreshCurrentView() {
 }
 
 async function fetchPayrollForCurrentSelection() {
-  const data = await apiFetch(`/payroll/${encodeURIComponent(state.selectedCategory)}/${state.currentYear}/${state.currentMonth}`);
+  const period = `${state.currentYear}/${state.currentMonth}`;
+  // Payroll and (for Sales) the route sheet are independent, so ask for both at the same time
+  const [data, sheet] = await Promise.all([
+    apiFetch(`/payroll/${encodeURIComponent(state.selectedCategory)}/${period}`),
+    state.selectedCategory === 'Sales' ? apiFetch(`/sales/${period}`) : Promise.resolve(null)
+  ]);
+
   if (data && data.payroll) {
     state.payrollData = data.payroll;
   }
-
-  if (state.selectedCategory === 'Sales') {
-    const sheet = await apiFetch(`/sales/${state.currentYear}/${state.currentMonth}`);
-    if (sheet && sheet.routes) {
-      state.salesSheet = sheet.routes;
-      state.fixedStaff = sheet.fixed_staff || [];
-    }
+  if (sheet && sheet.routes) {
+    state.salesSheet = sheet.routes;
+    state.fixedStaff = sheet.fixed_staff || [];
   }
 }
 
@@ -405,7 +407,7 @@ function renderEmployeeTab() {
     const rateCell = emp.pay_type === 'commission'
       ? `Commission ${parseFloat(emp.commission_rate || 0)}%<br><small style="color:#64748b;">${escapeHtml(emp.route || '-')} &middot; ${escapeHtml(emp.sales_role || '-')}</small>`
       : 'KES ' + formatKES(emp.daily_rate) + (emp.category === 'Sales' && emp.route
-          ? `<br><small style="color:#64748b;">${escapeHtml(emp.route)} &middot; Fixed rate</small>` : '');
+          ? `<br><small style="color:#64748b;">${escapeHtml(emp.route)} &middot; Fixed rate${emp.commission_rate > 0 ? ' + ' + parseFloat(emp.commission_rate) + '% commission' : ''}</small>` : '');
 
     tableHTML += `<tr>
       <td><strong>${escapeHtml(emp.id)}</strong></td>
@@ -445,7 +447,7 @@ function openEditEmployeeModal(empId) {
   document.getElementById('empPayType').value = emp.pay_type || 'daily';
   document.getElementById('empCommission').value = emp.commission_rate ? parseFloat(emp.commission_rate) : '';
   document.getElementById('empRoute').value = emp.route || '';
-  document.getElementById('empSalesRole').value = emp.sales_role || 'Driver';
+  document.getElementById('empSalesRole').value = emp.sales_role || (emp.pay_type === 'commission' ? 'Driver' : '');
   toggleSalesFields();
 
   document.getElementById('employeeModal').classList.add('active');
@@ -464,7 +466,8 @@ async function saveEmployee(event) {
   const active = document.getElementById('empActive').value === "true";
 
   const payType = document.getElementById('empPayType').value;
-  const isCommission = category === 'Sales' && payType === 'commission';
+  const isSales = category === 'Sales';
+  const isCommission = isSales && payType === 'commission';
 
   const payload = {
     id: code,
@@ -475,9 +478,10 @@ async function saveEmployee(event) {
     daily_rate: isCommission ? 0 : dailyRate,
     active,
     pay_type: isCommission ? 'commission' : 'daily',
-    route: isCommission ? document.getElementById('empRoute').value.trim() : null,
-    sales_role: isCommission ? document.getElementById('empSalesRole').value : null,
-    commission_rate: isCommission ? (parseFloat(document.getElementById('empCommission').value) || 0) : 0
+    // Sales staff (fixed-rate too) can have a route / shop, a role and a commission %
+    route: isSales ? document.getElementById('empRoute').value.trim() : null,
+    sales_role: isSales ? (document.getElementById('empSalesRole').value || null) : null,
+    commission_rate: isSales ? (parseFloat(document.getElementById('empCommission').value) || 0) : 0
   };
 
   const res = await apiFetch('/employees/save', {
@@ -621,9 +625,10 @@ function ensureAttendanceSearchBar(thead) {
   const table = thead.closest('table');
   if (!table) return;
   const anchor = table.closest('.table-responsive') || table;
+  const renderSoon = debounce(() => renderPayrollTable(), 200);
   const wrap = buildSearchBar('attendanceSearch', 'Search employee name or ID...', false, value => {
     state.attendanceSearch = value;
-    renderPayrollTable();
+    renderSoon();
   });
   anchor.parentNode.insertBefore(wrap, anchor);
 }
@@ -1079,6 +1084,7 @@ function toggleSalesFields() {
   const payType = document.getElementById('empPayType');
   const salesFields = document.getElementById('salesFields');
   const rate = document.getElementById('empRate');
+  const role = document.getElementById('empSalesRole');
   if (!category || !salesFields) return;
 
   const isSales = category.value === 'Sales';
@@ -1087,15 +1093,26 @@ function toggleSalesFields() {
 
   const isCommission = isSales && payType && payType.value === 'commission';
 
-  // Commission % and Route/Role are only needed for commission staff
-  ['empCommission'].forEach(id => {
-    const el = document.getElementById(id);
-    if (el && el.closest('.form-group')) el.closest('.form-group').style.display = isCommission ? '' : 'none';
-  });
+  // Sales staff (fixed-rate OR commission) can have a Commission %, a Route / shop and a Role
+  const commEl = document.getElementById('empCommission');
+  if (commEl && commEl.closest('.form-group')) commEl.closest('.form-group').style.display = isSales ? '' : 'none';
   const routeEl = document.getElementById('empRoute');
-  if (routeEl && routeEl.closest('.form-row')) routeEl.closest('.form-row').style.display = isCommission ? '' : 'none';
+  if (routeEl && routeEl.closest('.form-row')) routeEl.closest('.form-row').style.display = isSales ? '' : 'none';
 
-  // Commission staff have no daily rate
+  // Fixed-rate staff may have no role, so add a "None" choice for them; commission staff must pick one
+  if (role) {
+    let none = [...role.options].find(o => o.value === '');
+    if (!none) {
+      none = document.createElement('option');
+      none.value = '';
+      none.textContent = '-- None (fixed-rate staff) --';
+      role.insertBefore(none, role.firstChild);
+    }
+    none.disabled = !!isCommission;
+    if (isCommission && role.value === '') role.value = 'Driver';
+  }
+
+  // Commission-only staff have no daily rate
   if (rate) {
     rate.readOnly = isCommission;
     if (isCommission) rate.value = 0;
@@ -1113,22 +1130,35 @@ function toggleSalesFields() {
 function fixedStaffHTML() {
   const staff = state.fixedStaff || [];
   if (staff.length === 0) return '';
+  const sum = key => staff.reduce((t, s) => t + (Number(s[key]) || 0), 0);
   const rows = staff.map(s => `<tr>
     <td style="text-align:left; font-weight:600;">${escapeHtml(s.shop || '-')}</td>
     <td style="text-align:left;">${escapeHtml(s.name)}</td>
     <td><input type="number" class="table-input" style="width:70px;" min="0" step="1" value="${s.daily_rate}" onchange="saveEmployeeRate('${escapeHtml(s.employee_id)}', this.value)"></td>
     <td>${s.paid_days}</td>
     <td>${formatKES(s.basic_pay)}</td>
+    <td><input type="number" class="table-input" style="width:60px;" min="0" max="100" step="0.01" value="${parseFloat(s.commission_rate || 0)}" onchange="saveEmployeeRate('${escapeHtml(s.employee_id)}', this.value, 'commission_rate')"> %</td>
+    <td style="color:#15803d;">${formatKES(s.commission)}</td>
     <td style="color:#b91c1c;">${formatKES(s.deductions)}</td>
     <td style="font-weight:700; color:#15803d; background:#dcfce7;">${formatKES(s.net_pay)}</td>
   </tr>`).join('');
   return `
     <h3 style="margin:24px 0 8px;">Fixed-Rate Shop Staff</h3>
-    <p style="font-size:13px; color:#64748b; margin:0 0 12px;">Paid a fixed daily rate (KES) for each day marked P. Mark attendance in the main table above.</p>
+    <p style="font-size:13px; color:#64748b; margin:0 0 12px;">Paid a fixed daily rate (KES) for each day marked P, plus their Commission % of the shop's returns on those days. The commission tables above show that commission only. Mark attendance in the main table above.</p>
     <div class="table-responsive">
       <table class="payroll-table">
-        <thead><tr><th>Shop</th><th>Name</th><th>Daily Rate (KES)</th><th>Days Paid</th><th>Basic Pay</th><th>Deductions</th><th>Net Pay</th></tr></thead>
-        <tbody>${rows}</tbody>
+        <thead><tr><th>Shop</th><th>Name</th><th>Fixed Rate (KES/day)</th><th>Days Paid</th><th>Fixed Pay</th><th>Commission %</th><th>Commission</th><th>Deductions</th><th>Net Pay</th></tr></thead>
+        <tbody>
+          ${rows}
+          <tr style="font-weight:700; background:#f1f5f9;">
+            <td colspan="4" style="text-align:right;">TOTAL</td>
+            <td>${formatKES(sum('basic_pay'))}</td>
+            <td></td>
+            <td style="color:#15803d;">${formatKES(sum('commission'))}</td>
+            <td style="color:#b91c1c;">${formatKES(sum('deductions'))}</td>
+            <td style="color:#15803d;">${formatKES(sum('net_pay'))}</td>
+          </tr>
+        </tbody>
       </table>
     </div>`;
 }
@@ -1149,10 +1179,21 @@ function filterSalesRoutes(routes, query) {
   return out;
 }
 
+// Waits until typing pauses before redrawing, so each keystroke does not rebuild every table
+function debounce(fn, ms) {
+  let timer;
+  return (...args) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => fn(...args), ms);
+  };
+}
+
+const renderSalesSectionSoon = debounce(() => renderSalesSection(), 200);
+
 function onSalesSearch(kind, value) {
   if (kind === 'route') state.routeSearch = value;
   else state.summarySearch = value;
-  renderSalesSection(); // the box is rebuilt on each render, so renderSalesSection puts the cursor back
+  renderSalesSectionSoon(); // the box is rebuilt on each render, so renderSalesSection puts the cursor back
 }
 
 function renderSalesSection() {
@@ -1197,8 +1238,7 @@ function renderSalesSection() {
     <p style="font-size:13px; color:#64748b; margin:0 0 12px;">
       Enter the money each route returned every day. Each driver and sales person earns their commission % of that
       day's returns only on days they are marked <strong>P</strong> (Present), so if one is absent the other still earns.
-      Fixed-rate shop staff (shown with a KES rate) are paid their daily rate for every day marked <strong>P</strong>,
-      whatever the shop returned.
+      Fixed-rate shop staff are listed here with their commission only; their fixed rate, deductions and net pay are in the Fixed-Rate Shop Staff table at the bottom.
       Click a P / A cell to change attendance. Routes come from the Employee Register
       (Category: Sales, Pay Type: Commission, then set a Route, Role and Commission %).
     </p>`;
@@ -1269,10 +1309,10 @@ function renderSalesSection() {
                      <td rowspan="${span}">${formatKES(route.total_returns)}</td>` : ''}
         <td>${escapeHtml(p.role || '-')}</td>
         <td style="text-align:left;">${escapeHtml(p.name)}</td>
-        <td>${p.fixed ? `KES ${parseFloat(p.rate)}/day` : `${parseFloat(p.rate)}%`}</td>
-        <td style="font-weight:700; color:#15803d;">${formatKES(p.total)}${p.fixed ? '<div style="font-size:10px; font-weight:500; color:#64748b;">fixed pay</div>' : ''}</td>
-        <td style="color:#b91c1c;">${formatKES(p.deductions)}</td>
-        <td style="font-weight:700; color:#15803d; background:#dcfce7;">${formatKES(p.net_pay)}</td>
+        <td>${p.fixed ? parseFloat(p.commission_rate || 0) : parseFloat(p.rate)}%</td>
+        <td style="font-weight:700; color:#15803d;">${formatKES(p.total)}</td>
+        <td style="color:#b91c1c;">${p.fixed ? '-' : formatKES(p.deductions)}</td>
+        <td style="font-weight:700; color:#15803d; background:#dcfce7;">${p.fixed ? '-' : formatKES(p.net_pay)}</td>
       </tr>`;
     });
   });
@@ -1307,7 +1347,7 @@ function renderSalesSection() {
             <td colspan="2"></td>
           </tr>
           <tr style="font-weight:700; background:#f1f5f9;">
-            <td colspan="5" style="text-align:right;">Total paid to fixed-rate shop staff</td>
+            <td colspan="5" style="text-align:right;">Commission earned by fixed-rate shop staff (their fixed pay is in the table below)</td>
             <td style="color:#15803d;">${formatKES(totalFixed)}</td>
             <td colspan="2"></td>
           </tr>
@@ -1343,10 +1383,12 @@ function salesPersonRow(person, numDays) {
     </td>`;
   }
 
-  // Commission staff: a % box. Fixed-rate staff: a KES-per-day box.
-  const rateCell = person.fixed
-    ? `<td style="white-space:nowrap;">KES <input type="number" class="table-input" style="width:64px;" min="0" step="1" value="${parseFloat(person.rate)}" onchange="saveEmployeeRate('${escapeHtml(person.employee_id)}', this.value)"> <small>/day</small></td>`
-    : `<td><input type="number" class="table-input" style="width:60px;" min="0" max="100" step="0.01" value="${parseFloat(person.rate)}" onchange="saveEmployeeRate('${escapeHtml(person.employee_id)}', this.value)"> %</td>`;
+  // This table shows COMMISSION only. Fixed-rate staff are listed with their commission %; their fixed rate,
+  // deductions and net pay are in the Fixed-Rate Shop Staff table at the bottom.
+  const id = escapeHtml(person.employee_id);
+  const pct = person.fixed ? parseFloat(person.commission_rate || 0) : parseFloat(person.rate);
+  const field = person.fixed ? ", 'commission_rate'" : '';
+  const rateCell = `<td><input type="number" class="table-input" style="width:60px;" min="0" max="100" step="0.01" value="${pct}" onchange="saveEmployeeRate('${id}', this.value${field})"> %</td>`;
 
   return `<tr>
     <td style="font-weight:600;">${escapeHtml(person.role || '-')}</td>
@@ -1390,30 +1432,48 @@ async function saveRouteReturn(routeIdx, day, value) {
 // daily rate for everyone else.
 function rateCellHTML(item, calc, isSales) {
   const id = escapeHtml(item.employee_id);
+  const emp = state.employees.find(e => e.id === item.employee_id);
   if (calc.pay_type === 'commission') {
-    const emp = state.employees.find(e => e.id === item.employee_id);
     return `<td style="background:#f1f5f9;"><input type="number" class="table-input" style="width:60px;" min="0" max="100" step="0.01" value="${parseFloat(emp ? emp.commission_rate : 0)}" onchange="saveEmployeeRate('${id}', this.value)"> %</td>`;
   }
-  return `<td style="background:#f1f5f9;">KES <input type="number" class="table-input" style="width:70px;" min="0" step="1" value="${calc.daily_rate}" onchange="saveEmployeeRate('${id}', this.value)"> <small>/ ${calc.paid_days}d</small></td>`;
+  // Fixed-rate staff. In Sales they can also have a Commission % on top of the daily rate.
+  const commission = isSales
+    ? `<br>+ <input type="number" class="table-input" style="width:60px;" min="0" max="100" step="0.01" value="${parseFloat(emp ? emp.commission_rate : 0) || 0}" onchange="saveEmployeeRate('${id}', this.value, 'commission_rate')"> %`
+    : '';
+  return `<td style="background:#f1f5f9;">KES <input type="number" class="table-input" style="width:70px;" min="0" step="1" value="${calc.daily_rate}" onchange="saveEmployeeRate('${id}', this.value)"> <small>/ ${calc.paid_days}d</small>${commission}</td>`;
 }
 
 // Saved on the employee, so the Employee Register shows the new rate too
-async function saveEmployeeRate(empId, val) {
+async function saveEmployeeRate(empId, val, field) {
   const emp = state.employees.find(e => e.id === empId);
   const num = parseFloat(val);
-  const isComm = emp && emp.pay_type === 'commission';
+  // A percentage: commission staff's rate, or the commission % box of a fixed-rate Sales employee
+  const isPercent = field === 'commission_rate' || (emp && emp.pay_type === 'commission');
 
-  if (Number.isNaN(num) || num < 0 || (isComm && num > 100)) {
-    alert(isComm ? 'Enter a commission between 0 and 100.' : 'Enter a valid daily rate.');
+  if (Number.isNaN(num) || num < 0 || (isPercent && num > 100)) {
+    alert(isPercent ? 'Enter a commission between 0 and 100.' : 'Enter a valid daily rate.');
     renderPayrollTable(); // put the old value back
     return;
   }
 
+  const body = { employee_id: empId, year: state.currentYear, month: state.currentMonth, rate: num };
+  if (field) body.field = field;
+
   const res = await apiFetch('/employees/rate', {
     method: 'POST',
-    body: JSON.stringify({ employee_id: empId, year: state.currentYear, month: state.currentMonth, rate: num })
+    body: JSON.stringify(body)
   });
-  if (res && res.success) await loadAppData(); // refreshes the register, both tables and totals
+  if (res && res.success) {
+    // Keep the local copy in step instead of reloading every employee and every tab
+    if (emp) {
+      if (field === 'commission_rate' || emp.pay_type === 'commission') emp.commission_rate = num;
+      else emp.daily_rate = num;
+    }
+    await fetchPayrollForCurrentSelection();
+    renderEmployeeTab();
+    renderPayrollTable();
+    renderDashboard();
+  }
 }
 
 // One arrow at each end of the screen. Each press moves the tables a bit in the direction the arrow

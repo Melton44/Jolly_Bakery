@@ -71,14 +71,18 @@ def save_employee():
             return jsonify({'error': 'Route is required for commission staff'}), 400
         if sales_role not in SALES_ROLES:
             return jsonify({'error': f'Role on route must be one of {list(SALES_ROLES)}'}), 400
-    else:
-        sales_role, commission_rate = None, Decimal('0')
-        if category == COMMISSION_CATEGORY:
-            # Fixed-rate Sales staff keep their shop name (stored in the route column)
+    elif category == COMMISSION_CATEGORY:
+        # Fixed-rate Sales staff keep their shop name (stored in the route column) and can also earn a
+        # Commission % of that shop's returns on top of their daily rate.
+        if 'route' not in data:
             existing = db.session.get(Employee, emp_id)
             route = existing.route if existing else None
-        else:
-            route = None
+        if sales_role and sales_role not in SALES_ROLES:
+            return jsonify({'error': f'Role on route must be one of {list(SALES_ROLES)}'}), 400
+        if commission_rate > 0 and not route:
+            return jsonify({'error': 'Enter the shop / route this person earns commission on'}), 400
+    else:
+        route, sales_role, commission_rate = None, None, Decimal('0')
 
     try:
         numeric_rate = Decimal(str(daily_rate))
@@ -135,6 +139,17 @@ def set_employee_rate():
         return jsonify({'error': 'Employee not found'}), 404
     if data.get('rate') in (None, ''):
         return jsonify({'error': 'Rate is required'}), 400
+
+    if data.get('field') == 'commission_rate':
+        # Commission % for anyone in Sales (fixed-rate staff earn it on top of their daily rate)
+        if emp.category != COMMISSION_CATEGORY:
+            return jsonify({'error': 'Commission is only available in the Sales department'}), 400
+        try:
+            emp.commission_rate = _parse_rate(data.get('rate'))
+        except ValueError as e:
+            return jsonify({'error': str(e)}), 400
+        db.session.commit()
+        return jsonify({'success': True}), 200
 
     if emp.pay_type == 'commission':
         try:
@@ -250,8 +265,10 @@ def daily_commission(returns_map, rate_percent, att_map):
 
 
 def employee_commission(emp, attendance_recs, returns_by_route):
-    """Month total commission for a commission-paid employee on their route."""
-    if emp.pay_type != 'commission' or not emp.route:
+    """Month total commission: the person's Commission % of their route's returns on days marked Present.
+    Applies to commission-paid staff, and to fixed-rate Sales staff who have a Commission % and a route/shop
+    (they earn it on top of their daily rate)."""
+    if emp.category != COMMISSION_CATEGORY or not emp.route or not (emp.commission_rate or 0) > 0:
         return Decimal('0.00')
     att_map = {a.day: a.code for a in attendance_recs}
     earned = daily_commission(returns_by_route.get(emp.route, {}), emp.commission_rate or 0, att_map)
@@ -325,25 +342,40 @@ def compute_payroll_math(emp, payroll_rec, attendance_recs, rates, commission=De
 @api_bp.route('/payroll/<category>/<int:year>/<int:month>', methods=['GET'])
 def get_monthly_payroll(category, year, month):
     rates = get_statutory_rates()
-    employees = Employee.query.filter_by(category=category, active=True).all()
     commission_ctx = get_commission_context(year, month) if category == COMMISSION_CATEGORY else None
-    results = []
 
-    for emp in employees:
-        payroll_rec = MonthlyPayroll.query.filter_by(
-            employee_id=emp.id, year=year, month=month
-        ).first()
+    def load():
+        # Three queries for everybody, instead of two or more per employee
+        emps = Employee.query.filter_by(category=category, active=True).all()
+        ids = [e.id for e in emps]
+        payroll, attendance = {}, {}
+        if ids:
+            for rec in MonthlyPayroll.query.filter(
+                    MonthlyPayroll.employee_id.in_(ids), MonthlyPayroll.year == year, MonthlyPayroll.month == month).all():
+                payroll[rec.employee_id] = rec
+            for att in Attendance.query.filter(
+                    Attendance.employee_id.in_(ids), Attendance.year == year, Attendance.month == month).all():
+                attendance.setdefault(att.employee_id, []).append(att)
+        return emps, payroll, attendance
 
-        if not payroll_rec:
-            payroll_rec = MonthlyPayroll(
-                employee_id=emp.id, year=year, month=month, daily_rate_snapshot=emp.daily_rate
-            )
-            db.session.add(payroll_rec)
+    employees, payroll_by_emp, attendance_by_emp = load()
+
+    # First time this month is opened: create the missing monthly records in one go
+    missing = [e for e in employees if e.id not in payroll_by_emp]
+    if missing:
+        for emp in missing:
+            db.session.add(MonthlyPayroll(
+                employee_id=emp.id, year=year, month=month, daily_rate_snapshot=emp.daily_rate))
+        try:
             db.session.commit()
+        except IntegrityError:  # another request created them at the same moment
+            db.session.rollback()
+        employees, payroll_by_emp, attendance_by_emp = load()  # fresh objects after the commit
 
-        attendance_recs = Attendance.query.filter_by(
-            employee_id=emp.id, year=year, month=month
-        ).all()
+    results = []
+    for emp in employees:
+        payroll_rec = payroll_by_emp.get(emp.id)
+        attendance_recs = attendance_by_emp.get(emp.id, [])
         commission = (
             employee_commission(emp, attendance_recs, commission_ctx)
             if commission_ctx is not None else Decimal('0.00')
@@ -356,7 +388,7 @@ def get_monthly_payroll(category, year, month):
             'category': emp.category,
             'attendance': {a.day: a.code for a in attendance_recs},
             'calculations': calc,
-            'received': payroll_rec.received,
+            'received': bool(payroll_rec.received) if payroll_rec else False,
         })
 
     return jsonify({'category': category, 'year': year, 'month': month, 'payroll': results})
@@ -436,21 +468,47 @@ def _parse_rate(value, default='0'):
 @sales_bp.route('/<int:year>/<int:month>', methods=['GET'])
 def get_sales_sheet(year, month):
     """
-    Every Sales route with its daily returns and each person's daily/total pay, deductions and net pay.
-    Fixed-rate shop staff (e.g. KES 520/day) that have a shop name are listed on their shop's route too:
-    their "earned" is their fixed pay (daily rate on every day marked P), not a % of the returns.
+    Every Sales route with its daily returns and each person's daily/total COMMISSION, plus the fixed-rate
+    shop staff (their fixed rate, commission, deductions and net pay).
+    Loads everything in a handful of queries (not a few per person) so the page stays fast.
     """
     if not 1 <= month <= 12:
         return jsonify({'error': 'Invalid month'}), 400
 
     returns_by_route = get_commission_context(year, month)
     rates = get_statutory_rates()
-    staff = Employee.query.filter_by(category=COMMISSION_CATEGORY, active=True, pay_type='commission').all()
-    fixed_emps = Employee.query.filter_by(category=COMMISSION_CATEGORY, active=True, pay_type='daily') \
-                               .order_by(Employee.name.asc()).all()
+
+    staff = Employee.query.filter_by(category=COMMISSION_CATEGORY, active=True).all()
+    commission_staff = [e for e in staff if e.pay_type == 'commission']
+    fixed_emps = sorted((e for e in staff if e.pay_type != 'commission'), key=lambda e: e.name.lower())
+
+    # One query each for everybody's attendance and monthly payroll record
+    ids = [e.id for e in staff]
+    attendance_by_emp, payroll_by_emp = {}, {}
+    if ids:
+        for a in Attendance.query.filter(
+                Attendance.employee_id.in_(ids), Attendance.year == year, Attendance.month == month).all():
+            attendance_by_emp.setdefault(a.employee_id, []).append(a)
+        for rec in MonthlyPayroll.query.filter(
+                MonthlyPayroll.employee_id.in_(ids), MonthlyPayroll.year == year, MonthlyPayroll.month == month).all():
+            payroll_by_emp[rec.employee_id] = rec
+
+    def month_data(emp):
+        recs = attendance_by_emp.get(emp.id, [])
+        return recs, {a.day: a.code for a in recs}, payroll_by_emp.get(emp.id)
+
+    # Fixed-rate staff: worked out once, used by the route sheet AND the Fixed-Rate Shop Staff table
+    fixed = {}
+    for emp in fixed_emps:
+        recs, att_map, payroll_rec = month_data(emp)
+        route_returns = returns_by_route.get(emp.route, {}) if emp.route else {}
+        commission_daily = daily_commission(route_returns, emp.commission_rate or 0, att_map)
+        commission_total = sum(commission_daily.values(), Decimal('0.00'))
+        calc = compute_payroll_math(emp, payroll_rec, recs, rates, commission_total)
+        fixed[emp.id] = (att_map, commission_daily, commission_total, calc)
 
     routes = {}
-    for emp in staff + fixed_emps:
+    for emp in commission_staff + fixed_emps:
         if emp.route:
             routes.setdefault(emp.route, []).append(emp)
     for route_name in returns_by_route:
@@ -462,11 +520,8 @@ def get_sales_sheet(year, month):
         people = []
         # Drivers first, then everyone else (sales people, fixed-rate staff), each alphabetical
         for emp in sorted(routes[route_name], key=lambda e: (e.sales_role != 'Driver', e.name.lower())):
-            recs = Attendance.query.filter_by(employee_id=emp.id, year=year, month=month).all()
-            att_map = {a.day: a.code for a in recs}
-            payroll_rec = MonthlyPayroll.query.filter_by(employee_id=emp.id, year=year, month=month).first()
-
             if emp.pay_type == 'commission':
+                recs, att_map, payroll_rec = month_data(emp)
                 daily = daily_commission(route_returns, emp.commission_rate or 0, att_map)
                 total = sum(daily.values(), Decimal('0.00'))
                 calc = compute_payroll_math(emp, payroll_rec, recs, rates, total)
@@ -483,17 +538,21 @@ def get_sales_sheet(year, month):
                     'net_pay': calc['net_pay_due'],
                 })
             else:
-                calc = compute_payroll_math(emp, payroll_rec, recs, rates)
-                rate = calc['daily_rate']
+                att_map, commission_daily, commission_total, calc = fixed[emp.id]
                 people.append({
                     'employee_id': emp.id,
                     'name': emp.name,
                     'role': emp.sales_role or 'Fixed rate',
                     'fixed': True,
-                    'rate': rate,  # KES per day
+                    'rate': calc['daily_rate'],  # KES per day
+                    'commission_rate': float(emp.commission_rate or 0),
                     'attendance': att_map,
-                    'daily': {day: rate for day, code in att_map.items() if code == 'P'},
-                    'total': calc['basic_pay'],  # fixed pay for the month
+                    # The commission tables show COMMISSION ONLY. Fixed pay, deductions and net pay are in the
+                    # Fixed-Rate Shop Staff table at the bottom.
+                    'daily': {day: float(v) for day, v in commission_daily.items()},
+                    'fixed_pay': calc['basic_pay'],
+                    'commission': float(commission_total),
+                    'total': float(commission_total),  # commission only
                     'deductions': calc['total_deductions'],
                     'net_pay': calc['net_pay_due'],
                 })
@@ -507,9 +566,7 @@ def get_sales_sheet(year, month):
     # Fixed-rate Sales staff (e.g. shop staff on KES 520/day)
     fixed_staff = []
     for emp in fixed_emps:
-        recs = Attendance.query.filter_by(employee_id=emp.id, year=year, month=month).all()
-        payroll_rec = MonthlyPayroll.query.filter_by(employee_id=emp.id, year=year, month=month).first()
-        calc = compute_payroll_math(emp, payroll_rec, recs, rates)
+        _att, _daily, _total, calc = fixed[emp.id]
         fixed_staff.append({
             'employee_id': emp.id,
             'name': emp.name,
@@ -517,6 +574,8 @@ def get_sales_sheet(year, month):
             'daily_rate': calc['daily_rate'],
             'paid_days': calc['paid_days'],
             'basic_pay': calc['basic_pay'],
+            'commission_rate': float(emp.commission_rate or 0),
+            'commission': calc['commission'],
             'deductions': calc['total_deductions'],
             'net_pay': calc['net_pay_due'],
         })

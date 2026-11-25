@@ -1,7 +1,9 @@
 import os
+import time
 
-from flask import Flask, Response, abort, jsonify, redirect, send_from_directory
-from sqlalchemy import text
+from flask import Flask, Response, abort, g, jsonify, redirect, request, send_from_directory
+from sqlalchemy import event, text
+from sqlalchemy.engine import Engine
 
 from auth import current_login, init_auth
 from models import db, seed_defaults
@@ -20,6 +22,32 @@ db.init_app(app)
 app.register_blueprint(api_bp)
 app.register_blueprint(admin_bp)
 app.register_blueprint(sales_bp)
+
+# --- Speed diagnostics: how long each API call took and how many database queries it ran ---
+@event.listens_for(Engine, 'before_cursor_execute')
+def _count_queries(conn, cursor, statement, parameters, context, executemany):
+    try:
+        g.query_count = getattr(g, 'query_count', 0) + 1
+    except RuntimeError:  # not inside a request (start-up work)
+        pass
+
+
+@app.before_request
+def _start_timer():
+    g._started = time.perf_counter()
+
+
+@app.after_request
+def _log_slow(response):
+    started = getattr(g, '_started', None)
+    if started is not None and request.path.startswith('/api/'):
+        ms = (time.perf_counter() - started) * 1000
+        queries = getattr(g, 'query_count', 0)
+        response.headers['Server-Timing'] = f'app;dur={ms:.0f}'  # shows in Chrome DevTools > Network > Timing
+        if ms > 200 or queries > 20:
+            print(f'SLOW  {request.method} {request.path}  {ms:.0f} ms  {queries} queries')
+    return response
+
 
 # Login system: sessions, the /api/auth/* endpoints and the guard that protects everything else
 init_auth(app)
