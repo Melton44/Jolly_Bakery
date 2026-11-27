@@ -38,7 +38,11 @@ auth_bp = Blueprint('auth', __name__, url_prefix='/api/auth')
 PUBLIC_PATHS = {
     '/login', '/login.html', '/api/health',
     '/api/auth/status', '/api/auth/login', '/api/auth/setup', '/api/auth/logout',
+    # The biometric scanner cannot log in. It proves itself with the secret device key instead.
+    '/api/biometric/punch',
 }
+# The Hikvision terminal posts to /api/biometric/hikvision/<device key>; the key is part of the address
+PUBLIC_PREFIXES = ('/api/biometric/hikvision/',)
 
 
 class AuthLogin(db.Model):
@@ -369,7 +373,7 @@ def delete_login(login_id):
 # ==========================================
 def _require_login():
     path = request.path
-    if path in PUBLIC_PATHS:
+    if path in PUBLIC_PATHS or path.startswith(PUBLIC_PREFIXES):
         return None
 
     user = current_login()

@@ -1,5 +1,6 @@
 import calendar
 import io
+import json
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
@@ -187,8 +188,123 @@ def set_employee_rate():
 
 
 # ==========================================
-# 2. ATTENDANCE TOGGLING ENDPOINT
+# 2. ATTENDANCE TOGGLING & BIOMETRIC WEBHOOK
 # ==========================================
+def _resolve_biometric_employee(raw_id):
+    """Match scanner ID against Employee.biometric_id first, then Employee.id."""
+    if raw_id is None:
+        return None
+    token = str(raw_id).strip()
+    if not token:
+        return None
+    emp = Employee.query.filter_by(biometric_id=token, active=True).first()
+    if emp:
+        return emp
+    emp = db.session.get(Employee, token)
+    return emp if (emp and emp.active) else None
+
+
+def _parse_punch_datetime(raw_dt):
+    """Parse Hikvision ISO timestamp into naive local datetime, defaulting to now."""
+    if not raw_dt:
+        return datetime.now()
+    dt = datetime.fromisoformat(str(raw_dt).strip())
+    if dt.tzinfo is not None:
+        dt = dt.astimezone().replace(tzinfo=None)
+    return dt
+
+
+def _apply_punch_to_attendance(emp, punch_dt):
+    """
+    Set attendance code to 'P' and update sign_in_time (earliest scan of the day)
+    and sign_out_time (latest scan of the day).
+    """
+    y, m, d = punch_dt.year, punch_dt.month, punch_dt.day
+    att = Attendance.query.filter_by(employee_id=emp.id, year=y, month=m, day=d).first()
+
+    if not att:
+        att = Attendance(
+            employee_id=emp.id,
+            year=y,
+            month=m,
+            day=d,
+            code='P',
+            sign_in_time=punch_dt,
+            sign_out_time=None,
+        )
+        db.session.add(att)
+        try:
+            db.session.flush()
+        except IntegrityError:
+            db.session.rollback()
+            att = Attendance.query.filter_by(employee_id=emp.id, year=y, month=m, day=d).first()
+
+    if att:
+        att.code = 'P'
+        if att.sign_in_time is None:
+            att.sign_in_time = punch_dt
+        elif punch_dt < att.sign_in_time:
+            if att.sign_out_time is None or att.sign_in_time > att.sign_out_time:
+                att.sign_out_time = att.sign_in_time
+            att.sign_in_time = punch_dt
+        elif punch_dt > att.sign_in_time:
+            if att.sign_out_time is None or punch_dt > att.sign_out_time:
+                att.sign_out_time = punch_dt
+
+    db.session.commit()
+    return att
+
+
+@api_bp.route('/biometric/punch', methods=['POST'])
+def biometric_punch_webhook():
+    """
+    Receives Hikvision DS-K1T342MFX-E1 HTTP Listening events (multipart/form-data
+    with 'event_log' or raw JSON) and records sign-in/sign-out + Present ('P').
+    """
+    raw_payload = (
+        request.form.get('event_log')
+        or request.form.get('Picture')
+        or (request.data.decode('utf-8', errors='ignore') if request.data else '')
+    ).strip()
+
+    if not raw_payload:
+        return jsonify({'status': 'ignored', 'reason': 'empty_payload'}), 200
+
+    try:
+        data = json.loads(raw_payload)
+    except json.JSONDecodeError:
+        return jsonify({'status': 'error', 'reason': 'invalid_json'}), 400
+
+    event_type = str(data.get('eventType') or '').lower()
+    if event_type in ('heartbeatevent', 'heartbeat'):
+        return jsonify({'status': 'ignored', 'reason': 'heartbeat'}), 200
+
+    access_event = data.get('AccessControllerEvent') or {}
+    emp_code = access_event.get('employeeNoString') or data.get('employeeNoString')
+    if not emp_code:
+        return jsonify({'status': 'ignored', 'reason': 'no_employee_id'}), 200
+
+    emp = _resolve_biometric_employee(emp_code)
+    if not emp:
+        return jsonify({'status': 'ignored', 'reason': 'unknown_or_inactive_employee', 'id': emp_code}), 200
+
+    try:
+        punch_dt = _parse_punch_datetime(data.get('dateTime'))
+    except ValueError:
+        punch_dt = datetime.now()
+
+    att = _apply_punch_to_attendance(emp, punch_dt)
+    return jsonify({
+        'status': 'ok',
+        'employee_id': emp.id,
+        'name': emp.name,
+        'date': f'{punch_dt.year:04d}-{punch_dt.month:02d}-{punch_dt.day:02d}',
+        'code': att.code,
+        'sign_in': att.sign_in_time.strftime('%H:%M') if att.sign_in_time else None,
+        'sign_out': att.sign_out_time.strftime('%H:%M') if att.sign_out_time else None,
+    }), 200
+
+
 @api_bp.route('/attendance/toggle', methods=['POST'])
 def toggle_attendance():
     data = request.get_json() or {}
@@ -513,8 +629,8 @@ def build_sales_sheet(staff, fixed_emps, attendance_by_emp, payroll_by_emp, retu
     """
     The Sales sheet. Pure maths on data that is already loaded (no database access), and every person
     is worked out exactly once (fixed-rate staff used to be calculated twice).
-      - commission staff earn their % of the route's returns on days marked P
-      - fixed-rate shop staff earn their daily rate on days marked P PLUS their commission % of the
+- commission staff earn their % of the route's returns on days marked P
+- fixed-rate shop staff earn their daily rate on days marked P PLUS their commission % of the
         shop's returns on those days (set the % to 0 for no commission)
     Returns (routes, fixed_staff).
     """
